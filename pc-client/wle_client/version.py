@@ -1,0 +1,4 @@
+APP_NAME = "ESP-WLE-Debug"
+APP_VERSION = "2.0.1"
+APP_TITLE = "ESP-WLE-Debug · 无线调试工作台"
+APP_ORGANIZATION = "ESP-WLE"

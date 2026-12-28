@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+/build/
+/dist/
+/firmware-esp32s3/build/
+/legacy/
+*.log
+Thumbs.db
+.DS_Store
