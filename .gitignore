@@ -6,6 +6,7 @@ __pycache__/
 /build/
 /dist/
 /firmware-esp32s3/build/
+/firmware-esp8266/.pio/
 /legacy/
 *.log
 Thumbs.db

@@ -73,6 +73,22 @@ if (Test-Path $FlashBat) {
     Copy-Item -LiteralPath $FlashBat -Destination $DistDir -Force
 }
 
+$Firmware8266Dist = Join-Path $DistDir 'firmware-esp8266'
+$Firmware8266Build = Join-Path $Root 'firmware-esp8266\.pio\build'
+if (Test-Path $Firmware8266Build) {
+    New-Item -ItemType Directory -Force $Firmware8266Dist | Out-Null
+    foreach ($EnvName in @('esp01_1m', 'esp01', 'esp12e')) {
+        $Bin = Join-Path $Firmware8266Build "$EnvName\firmware.bin"
+        if (Test-Path $Bin) {
+            Copy-Item -LiteralPath $Bin -Destination (Join-Path $Firmware8266Dist "firmware-$EnvName.bin") -Force
+        }
+    }
+}
+$FlashBat8266 = Join-Path $Root 'flash_esp8266.bat'
+if (Test-Path $FlashBat8266) {
+    Copy-Item -LiteralPath $FlashBat8266 -Destination $DistDir -Force
+}
+
 $ExeInfo = Get-Item $ExePath
 Write-Host ("SUCCESS: {0} ({1:N1} MB) - {2} pages, bundled Keil driver {3} bytes" -f
     $ExeInfo.FullName, ($ExeInfo.Length / 1MB), $Smoke.pages, $Smoke.driver_bytes) -ForegroundColor Green
