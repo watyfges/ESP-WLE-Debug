@@ -14,6 +14,7 @@ GitHub Releases: <https://github.com/watyfges/ESP-WLE-Debug/releases/latest>
 | :--- | :--- |
 | `ESP-WLE-Client.exe` | Windows 10 / 11 x64 单文件客户端（Python + PySide6，无需安装 Python） |
 | `ESP-WLE-ESP32S3-Flasher-v2.0.1.zip` | ESP32-S3 固件串口烧录工具包：`flash_esp32s3.bat` + `firmware-esp32s3` 固件镜像，解压即用 |
+| `ESP-WLE-ESP8266-Flasher-v1.0.0.zip` | ESP8266 固件串口烧录工具包：`flash_esp8266.bat` + `firmware-esp8266` 三种容量镜像（ESP-01S 1MB / ESP-01 512KB / ESP-12E/F 4MB），解压即用 |
 
 仓库只保存源码、文档与测试；`dist/` 下的 exe、固件构建输出和烧录工具压缩包通过 GitHub Releases 发布，不提交到 Git 历史。
 
@@ -108,6 +109,8 @@ GitHub Releases: <https://github.com/watyfges/ESP-WLE-Debug/releases/latest>
 - **会话释放**：PC 客户端正常断开 / 退出时立即释放独占锁；电脑异常断电或断网时，设备在心跳超时（约 12 秒）后自动释放占用；ESP8266 掉线重连也会强制清锁。
 
 ### 烧录
+
+Releases 中的 `ESP-WLE-ESP8266-Flasher-v1.0.0.zip` 已包含 `flash_esp8266.bat`、三个容量变体镜像与 `README-FLASH.txt`，解压即用；也可从仓库根目录直接运行脚本（自动读取 `dist/firmware-esp8266` 或本地 PlatformIO 构建结果）。
 
 ```text
 双击交互式选择:                          flash_esp8266.bat
