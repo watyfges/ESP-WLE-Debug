@@ -1,6 +1,6 @@
 # ESP-WLE-Debug — ESP32-S3 / ESP8266 无线 SWD 调试器与串口透传套件
 
-一套基于 **ESP32-S3-DevKitC-1** 的无线调试器方案：通过 Wi-Fi 提供 **SWD 烧录 / 在线调试 + 硬件 UART 全双工透传**，并支持一键接入 **Keil MDK（ESP-WLE-Debug）**。另提供 **ESP8266（ESP-01 / ESP-01S / ESP-12E/F）** 移植固件，协议与 PC 客户端完全兼容，见[第三部分](#三esp8266-固件串口烧录与接线flash_esp8266bat)。
+一套基于 **ESP32-S3-DevKitC-1** 的无线调试器方案：通过 Wi-Fi 提供 **SWD 烧录 / 在线调试 + 硬件 UART 全双工透传**，并支持一键接入 **Keil MDK（ESP-WLE-Debug）**。另提供 **ESP8266（ESP-01 / ESP-01S / ESP-12E/F）** 移植固件，协议与 PC 客户端完全兼容，接线见[第二部分](#二硬件接线)，烧录见[第四部分](#四esp8266-固件串口烧录flash_esp8266bat)。
 
 **Windows 客户端已从 C++ ImGui 重构为 Python + PySide6（v2.0.1）**：以纯白卡片为主的现代化浅色界面、六个独立功能页面、后台线程 I/O、单文件 exe 打包。旧 C++ 客户端已停止维护并从当前仓库移除。
 
@@ -66,7 +66,53 @@ GitHub Releases: <https://github.com/watyfges/ESP-WLE-Debug/releases/latest>
 
 ---
 
-## 二、ESP32-S3 固件串口烧录（flash_esp32s3.bat）
+## 二、硬件接线
+
+### ESP32-S3（ESP32-S3-DevKitC-1）硬件接线
+
+将开发板 **USB 接口朝下**，所有对外供电、SWD 调试与透传串口均集中在左侧 `J1` 排针。
+
+| 接口功能 | 板载丝印 | ESP32-S3 GPIO | 排针物理位置（USB 朝下） | 连接目标板说明 |
+| :--- | :---: | :---: | :--- | :--- |
+| **VCC 3.3V** | `3V3` | — | 左侧 J1 第 1 / 2 脚 | 3.3V 电源输出 |
+| **SWCLK** | `4` | **GPIO 4** | 左侧 J1 第 4 脚 | 接目标芯片 `SWCLK` |
+| **SWDIO** | `5` | **GPIO 5** | 左侧 J1 第 5 脚 | 接目标芯片 `SWDIO` |
+| **NRST（可选）** | `6` | **GPIO 6** | 左侧 J1 第 6 脚 | 接目标芯片 `NRST`（不接亦支持软复位） |
+| **TX（串口发）** | `17` | **GPIO 17** | 左侧 J1 第 10 脚 | 接目标板 `RX` |
+| **RX（串口收）** | `18` | **GPIO 18** | 左侧 J1 第 11 脚 | 接目标板 `TX` |
+| **VCC 5V** | `5V` | — | 左侧 J1 第 21 脚 | 5V 电源输出（IO 逻辑电平为 3.3V） |
+| **GND** | `G` | — | 左侧 J1 第 22 脚 | 共地引脚 |
+| **板载状态灯** | `48` / `38` | **GPIO 48 + 38** | 板载 WS2812 RGB 彩灯 | 自动兼容 v1.0（IO48）与 v1.1（IO38） |
+
+#### 配网与状态灯逻辑
+
+1. **首次启动 / 20 秒超时自动配网**：上电后尝试连接 WiFi，首次未配置或 20 秒未连上时，状态灯以橙色 2Hz 快闪，并发射开放热点（默认 `ESP-WLE-XXXX`，内置 DHCP 与 Web 引导）。
+2. **Web 后台**：连上热点后访问 `http://192.168.4.1`，可扫描并配置路由器 WiFi、修改设备名称、查看占用状态、调整引脚。
+3. **正常在线**：连入路由器后绿色常亮；SWD 烧录或串口收发时蓝青色高频闪烁。
+
+### ESP8266（ESP-01 / ESP-01S / ESP-12E/F）硬件接线
+
+| 功能 | ESP-01 / ESP-01S 引脚 | ESP8266 GPIO | 说明 |
+| :--- | :---: | :---: | :--- |
+| **VCC** | `VCC` | — | 3.3V 供电（峰值约 300 mA，建议 ≥500 mA 电源） |
+| **GND** | `GND` | — | 与目标板、烧录器共地 |
+| **CH_PD（使能）** | `CH_PD` | — | 接 3.3V 使能芯片 |
+| **SWCLK** | `IO2` | **GPIO 2** | 接目标 `SWCLK`；也是启动脚，上电时必须为高电平 |
+| **SWDIO** | `IO0` | **GPIO 0** | 接目标 `SWDIO`；也是下载模式选择脚，上电时必须为高电平，**被拉低会进入下载模式而不启动固件** |
+| **TX（串口发）** | `TXD` | **GPIO 1** | 接目标板 `RX`；与烧录口共用，固件已关闭调试输出 |
+| **RX（串口收）** | `RXD` | **GPIO 3** | 接目标板 `TX` |
+| **RST** | `RST` | — | 低电平复位（可选） |
+| **NRST** | — | — | ESP-01 8 脚未引出可用复位脚，默认 `NRST=未接（255）`，走软复位 |
+| **状态灯** | — | — | ESP-01 无可编程 LED，默认不启用（配网页可选单色灯引脚） |
+
+注意事项：
+
+- **启动脚冲突**：GPIO0 / GPIO2 上电时必须为高电平。如果目标板把 SWDIO / SWCLK 拉低，ESP-01 会无法启动或误入下载模式。建议先给 ESP-01 上电（或复位）让其启动完成后再连接目标板，或确认目标板这两个脚在复位期间为高阻并在 SWCLK/SWDIO 上加 10 kΩ 上拉。
+- **ESP-12E / ESP-12F 等模组**：可通过配网页修改 SWCLK/SWDIO/TX/RX/NRST 引脚（GPIO 6–11 为 Flash 专用，不可选；GPIO16 仅支持慢速输出，不建议做 SWCLK），并支持把 UART0 交换到 GPIO15(TX)/GPIO13(RX)。
+
+---
+
+## 三、ESP32-S3 固件串口烧录（flash_esp32s3.bat）
 
 需要离线给 ESP32-S3 开发板刷写本项目的 USB 无线调试固件时，解压 Releases 中的 `ESP-WLE-ESP32S3-Flasher-v2.0.1.zip` 并双击 [`flash_esp32s3.bat`](flash_esp32s3.bat)（仓库根目录也有脚本源码）。脚本会自动查找 Arduino ESP32 核心附带的 `esptool.exe`，列出当前串口，按提示输入 COM 口和烧录方式即可。
 
@@ -82,7 +128,7 @@ GitHub Releases: <https://github.com/watyfges/ESP-WLE-Debug/releases/latest>
 | **2** | `firmware-esp32s3.ino.merged.bin @ 0x0`（完整 4 MB 整包） | 首次烧录或救砖；**会清空 NVS，烧录后需要重新配网**，脚本会二次确认 |
 | **3** | 仅应用 `firmware-esp32s3.ino.bin @ 0x10000` | 已烧过本项目固件的设备做应用升级；最快，保留 bootloader / 分区表 / NVS |
 
-接线与下载模式：
+烧录与下载模式：
 
 1. 推荐使用 ESP32-S3-DevKitC-1 上标有 **UART / COM** 的 USB 口。若电脑没有识别串口，先检查 USB 数据线和 USB 转串口驱动。
 2. 如果 esptool 无法自动连接，手动进入下载模式：**按住 BOOT（GPIO0）→ 点按一下 RESET/EN → 松开 BOOT**，然后运行脚本。
@@ -94,9 +140,9 @@ GitHub Releases: <https://github.com/watyfges/ESP-WLE-Debug/releases/latest>
 
 ---
 
-## 三、ESP8266 固件串口烧录与接线（flash_esp8266.bat）
+## 四、ESP8266 固件串口烧录（flash_esp8266.bat）
 
-[`firmware-esp8266/`](firmware-esp8266/) 是将本固件移植到 **ESP8266** 的 PlatformIO 工程（Arduino ESP8266 core 3.1.2，默认环境 `esp01_1m`）。它直接复用 [`protocol/wle_protocol.h`](protocol/wle_protocol.h)：UDP `32400` 发现、TCP `3240` DAP/SWD、TCP `3241` 独占会话与 UART 透传均与 ESP32-S3 版一致，**PC 客户端与 Keil 桥接驱动无需改动**；`firmware-esp32s3/` 保持原样未动。
+[`firmware-esp8266/`](firmware-esp8266/) 是将本固件移植到 **ESP8266** 的 PlatformIO 工程（Arduino ESP8266 core 3.1.2，默认环境 `esp01_1m`）。它直接复用 [`protocol/wle_protocol.h`](protocol/wle_protocol.h)：UDP `32400` 发现、TCP `3240` DAP/SWD、TCP `3241` 独占会话与 UART 透传均与 ESP32-S3 版一致，**PC 客户端与 Keil 桥接驱动无需改动**；`firmware-esp32s3/` 保持原样未动。接线见[第二部分](#二硬件接线)。
 
 受 ESP8266 单核与资源限制，行为与 ESP32-S3 版有以下差异：
 
@@ -135,38 +181,20 @@ Releases 中的 `ESP-WLE-ESP8266-Flasher-v1.0.0.zip` 已包含 `flash_esp8266.ba
 
 烧录要点：
 
-1. **接线（ESP-01 / ESP-01S 8 脚）**：`VCC`、`CH_PD(EN)` 接 3.3V（电源需 ≥500 mA，**切勿接 5V**），`GND` 与烧录器共地，模块 `TX` 接烧录器 `RX`、模块 `RX` 接烧录器 `TX`。
-2. **进入下载模式**：`GPIO0` 接 `GND` 后上电（或点按 `RST`）再运行脚本；烧录完成后断开 `GPIO0` 与 `GND`，按 `RST` 或重新上电启动。烧录前关闭串口监视器 / Keil / PlatformIO 等占用串口的程序，并先断开目标板 SWCLK/SWDIO 连线。
-3. 默认波特率 `460800`；USB 转串口不稳定时设置环境变量 `WLE_FLASH_BAUD=115200` 重试。
-4. 脚本优先使用 PlatformIO 自带的 `penv\Scripts\python.exe` + `tool-esptoolpy\esptool.py`（esptool 3.0 即可），也可用 `ESPTOOL_EXE` 指定 esptool；`WLE_FW_BIN` 可指定单个固件完整路径。
-5. 固件镜像查找顺序：`firmware-esp8266\firmware-espXX.bin`（发布包布局）→ `dist\firmware-esp8266\firmware-espXX.bin`（仓库布局）→ `firmware-esp8266\.pio\build\<环境>\firmware.bin`。
-6. 重新构建：在 `firmware-esp8266` 目录执行 `pio run -e esp01_1m`（或 `-e esp01`、`-e esp12e`）；`scripts/build_all.ps1` 会把三个变体复制到 `dist/firmware-esp8266/` 并复制 `flash_esp8266.bat` 到 `dist/`。
+1. **进入下载模式**（接线见[第二部分](#二硬件接线)）：`GPIO0` 接 `GND` 后上电（或点按 `RST`）再运行脚本；烧录完成后断开 `GPIO0` 与 `GND`，按 `RST` 或重新上电启动。烧录前关闭串口监视器 / Keil / PlatformIO 等占用串口的程序，并先断开目标板 SWCLK/SWDIO 连线。
+2. 默认波特率 `460800`；USB 转串口不稳定时设置环境变量 `WLE_FLASH_BAUD=115200` 重试。
+3. 脚本优先使用 PlatformIO 自带的 `penv\Scripts\python.exe` + `tool-esptoolpy\esptool.py`（esptool 3.0 即可），也可用 `ESPTOOL_EXE` 指定 esptool；`WLE_FW_BIN` 可指定单个固件完整路径。
+4. 固件镜像查找顺序：`firmware-esp8266\firmware-espXX.bin`（发布包布局）→ `dist\firmware-esp8266\firmware-espXX.bin`（仓库布局）→ `firmware-esp8266\.pio\build\<环境>\firmware.bin`。
+5. 重新构建：在 `firmware-esp8266` 目录执行 `pio run -e esp01_1m`（或 `-e esp01`、`-e esp12e`）；`scripts/build_all.ps1` 会把三个变体复制到 `dist/firmware-esp8266/` 并复制 `flash_esp8266.bat` 到 `dist/`。
 
-### ESP8266 硬件接线
+### 配网说明
 
-| 功能 | ESP-01 / ESP-01S 引脚 | ESP8266 GPIO | 说明 |
-| :--- | :---: | :---: | :--- |
-| **VCC** | `VCC` | — | 3.3V 供电（峰值约 300 mA，建议 ≥500 mA 电源） |
-| **GND** | `GND` | — | 与目标板、烧录器共地 |
-| **CH_PD（使能）** | `CH_PD` | — | 接 3.3V 使能芯片 |
-| **SWCLK** | `IO2` | **GPIO 2** | 接目标 `SWCLK`；也是启动脚，上电时必须为高电平 |
-| **SWDIO** | `IO0` | **GPIO 0** | 接目标 `SWDIO`；也是下载模式选择脚，上电时必须为高电平，**被拉低会进入下载模式而不启动固件** |
-| **TX（串口发）** | `TXD` | **GPIO 1** | 接目标板 `RX`；与烧录口共用，固件已关闭调试输出 |
-| **RX（串口收）** | `RXD` | **GPIO 3** | 接目标板 `TX` |
-| **RST** | `RST` | — | 低电平复位（可选） |
-| **NRST** | — | — | ESP-01 8 脚未引出可用复位脚，默认 `NRST=未接（255）`，走软复位 |
-| **状态灯** | — | — | ESP-01 无可编程 LED，默认不启用（配网页可选单色灯引脚） |
-
-注意事项：
-
-- **启动脚冲突**：GPIO0 / GPIO2 上电时必须为高电平。如果目标板把 SWDIO / SWCLK 拉低，ESP-01 会无法启动或误入下载模式。建议先给 ESP-01 上电（或复位）让其启动完成后再连接目标板，或确认目标板这两个脚在复位期间为高阻并在 SWCLK/SWDIO 上加 10 kΩ 上拉。
-- **ESP-12E / ESP-12F 等模组**：可通过配网页修改 SWCLK/SWDIO/TX/RX/NRST 引脚（GPIO 6–11 为 Flash 专用，不可选；GPIO16 仅支持慢速输出，不建议做 SWCLK），并支持把 UART0 交换到 GPIO15(TX)/GPIO13(RX)。
 - **首次配网**：上电后尝试连接已保存 WiFi，首次或 20 秒未连上则进入 AP 配网模式；手机/电脑连接热点 `ESP-WLE-XXXX`（无密码），浏览器打开 `http://192.168.4.1` 扫描 WiFi、设置设备名 / 引脚 / 波特率并保存。保存后设备切回 STA；连上路由器后即可在 PC 客户端搜索到设备，HTTP 管理页自动关闭。
 - **重新配网**：用 `flash_esp8266.bat COMx 2 <容量>` 擦除 EEPROM 重新烧录，或从配网页重新触发；设备上电 20 秒连不上原 WiFi 时也会自动回到 AP 配网热点（设备名后缀取 MAC 末两字节）。
 
 ---
 
-## 四、目录结构
+## 五、目录结构
 
 ```text
 ESP-WLE-Debug\
@@ -215,7 +243,7 @@ Keil 的工具链要求调试器 DLL 必须是 32 位，因此 `keil-driver` 仍
 
 ---
 
-## 五、六页面功能
+## 六、六页面功能
 
 | 页面 | 主要能力 |
 | :--- | :--- |
@@ -233,30 +261,6 @@ Keil 的工具链要求调试器 DLL 必须是 32 位，因此 `keil-driver` 仍
 - **虚拟 COM 桥接**：需要先用虚拟串口工具（例如 com0com / VSPD）创建一对互联的 COM 端口，再把其中一端绑定到客户端。已有真实串口也可绑定，但串口参数固定为 8N1，不受 Keil 占用影响。
 - **Keil 接入**：安装/删除前请关闭 Keil uVision；若文件被占用，客户端会提示关闭后重试。删除不会改动 Keil 原生 `ARM\BIN` 下的文件，只清理它创建的 `ARM\ESP_WLE` 目录与 `TOOLS.INI` 中的注册项。
 - **在线调试**：Keil 调试期间客户端可直接查看实时遥测；建议此时不要同时在客户端点击“识别芯片”，因为两者都会占用 DAP 通道。
-
----
-
-## 六、乐鑫 44 引脚标准版（ESP32-S3-DevKitC-1）硬件接线
-
-将开发板 **USB 接口朝下**，所有对外供电、SWD 调试与透传串口均集中在左侧 `J1` 排针。
-
-| 接口功能 | 板载丝印 | ESP32-S3 GPIO | 排针物理位置（USB 朝下） | 连接目标板说明 |
-| :--- | :---: | :---: | :--- | :--- |
-| **VCC 3.3V** | `3V3` | — | 左侧 J1 第 1 / 2 脚 | 3.3V 电源输出 |
-| **SWCLK** | `4` | **GPIO 4** | 左侧 J1 第 4 脚 | 接目标芯片 `SWCLK` |
-| **SWDIO** | `5` | **GPIO 5** | 左侧 J1 第 5 脚 | 接目标芯片 `SWDIO` |
-| **NRST（可选）** | `6` | **GPIO 6** | 左侧 J1 第 6 脚 | 接目标芯片 `NRST`（不接亦支持软复位） |
-| **TX（串口发）** | `17` | **GPIO 17** | 左侧 J1 第 10 脚 | 接目标板 `RX` |
-| **RX（串口收）** | `18` | **GPIO 18** | 左侧 J1 第 11 脚 | 接目标板 `TX` |
-| **VCC 5V** | `5V` | — | 左侧 J1 第 21 脚 | 5V 电源输出（IO 逻辑电平为 3.3V） |
-| **GND** | `G` | — | 左侧 J1 第 22 脚 | 共地引脚 |
-| **板载状态灯** | `48` / `38` | **GPIO 48 + 38** | 板载 WS2812 RGB 彩灯 | 自动兼容 v1.0（IO48）与 v1.1（IO38） |
-
-### 配网与状态灯逻辑
-
-1. **首次启动 / 20 秒超时自动配网**：上电后尝试连接 WiFi，首次未配置或 20 秒未连上时，状态灯以橙色 2Hz 快闪，并发射开放热点（默认 `ESP-WLE-XXXX`，内置 DHCP 与 Web 引导）。
-2. **Web 后台**：连上热点后访问 `http://192.168.4.1`，可扫描并配置路由器 WiFi、修改设备名称、查看占用状态、调整引脚。
-3. **正常在线**：连入路由器后绿色常亮；SWD 烧录或串口收发时蓝青色高频闪烁。
 
 ---
 
