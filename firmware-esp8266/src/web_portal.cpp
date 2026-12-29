@@ -5,9 +5,12 @@
 #include "swd_dap_engine.h"
 #include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
+#include <Updater.h>
 
 static ESP8266WebServer s_server(80);
 static bool s_portalStarted = false;
+static bool s_apOtaOk = false;
+static String s_apOtaErr;
 
 static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -70,7 +73,7 @@ button{padding:9px 16px;border-radius:8px;border:none;font-size:0.9rem;font-weig
     </div>
     <div class="pin-tip">
       <b>ESP-01 / ESP-01S (8 脚) 默认接线：</b> SWCLK=GPIO<span id="pClk">2</span> · SWDIO=GPIO<span id="pDio">0</span> · TX=GPIO<span id="pTx">1</span>(→目标RX) · RX=GPIO<span id="pRx">3</span>(←目标TX) · NRST=<span id="pRst">未接</span><br>
-      连上路由器后 HTTP 管理页会自动让位给调试端口 3240 / 3241（ESP8266 lwIP 只有 2 个监听槽）；需要重新配网时，让设备连不上原 WiFi（或恢复出厂）等待 20 秒即回到本热点。
+      连上路由器后可直接访问 <b>http://&lt;设备IP&gt;:3240/</b> 打开轻量管理后台（与调试端口复用，无需额外占用监听槽），直接修改 WiFi 或一键切回本配网热点。
     </div>
   </div>
 
@@ -146,6 +149,21 @@ button{padding:9px 16px;border-radius:8px;border:none;font-size:0.9rem;font-weig
       <button class="btn-d" onclick="factoryReset()">恢复出厂设置</button>
     </div>
   </div>
+
+  <div class="card">
+    <h2>在线固件升级 (OTA)</h2>
+    <div class="row">
+      <label>选择 .bin 固件（ESP-01/01S 选 <b>firmware-esp01_1m.bin</b>，ESP-12E 选 <b>firmware-esp12e.bin</b>；当前可用空间：<span id="otaFree">-</span>）</label>
+      <input type="file" id="otaFile" accept=".bin">
+    </div>
+    <div style="height:8px;background:#0f172a;border-radius:99px;overflow:hidden;border:1px solid var(--border);margin-top:6px">
+      <div id="otaBar" style="height:100%;width:0%;background:var(--primary);transition:width .1s"></div>
+    </div>
+    <div id="otaMsg" class="pin-tip" style="margin-top:8px">升级期间请勿断电，完成后设备会自动重启。</div>
+    <div class="btns">
+      <button class="btn-p" id="btnOta" onclick="uploadOta()">上传并升级固件</button>
+    </div>
+  </div>
 </div>
 <div class="toast" id="toast">已保存</div>
 <script>
@@ -161,6 +179,7 @@ async function loadStatus(fillInputs){
     document.getElementById('stClient').style.color=d.client_busy?'#38bdf8':'#10b981';
     document.getElementById('stUart').textContent=d.uart_baud+' bps';
     document.getElementById('stSys').textContent=d.fw+' | '+d.free_heap+'B';
+    if(d.free_ota!==undefined){document.getElementById('otaFree').textContent=Math.floor(d.free_ota/1024)+' KB';}
     const b=document.getElementById('modeBadge');
     b.textContent=d.ap_mode?'AP 配网模式 (无密码 DHCP)':'已连接路由器 (TCP服务器就绪)';
     b.className='badge '+(d.ap_mode?'b-ap':'b-ok');
@@ -234,6 +253,26 @@ async function saveDevice(){
 async function kickClient(){await fetch('/api/kick',{method:'POST'});msg('已释放客户端独占会话');loadStatus();}
 async function rebootDev(){if(confirm('确定重启 ESP-WLE 调试器吗？')){await fetch('/api/reboot',{method:'POST'});msg('设备正在重启...');}}
 async function factoryReset(){if(confirm('确定清空所有 WiFi 与自定义设置恢复出厂吗？')){await fetch('/api/reset',{method:'POST'});msg('已恢复出厂并重启...');}}
+function uploadOta(){
+  const f=document.getElementById('otaFile').files[0];
+  if(!f){msg('请先选择 .bin 固件文件',true);return;}
+  if(!f.name.toLowerCase().endsWith('.bin')){msg('仅支持 .bin 固件文件',true);return;}
+  const btn=document.getElementById('btnOta'),bar=document.getElementById('otaBar'),tip=document.getElementById('otaMsg');
+  btn.disabled=true;bar.style.width='0%';tip.textContent='正在上传 0%...';
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/ota',true);
+  xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);bar.style.width=p+'%';tip.textContent='正在上传 '+p+'% ('+Math.round(e.loaded/1024)+'/'+Math.round(e.total/1024)+' KB)...';}};
+  xhr.onload=()=>{
+    btn.disabled=false;
+    try{
+      const r=JSON.parse(xhr.responseText);
+      if(xhr.status===200&&r.ok){bar.style.width='100%';bar.style.background='#10b981';tip.textContent=r.msg||'升级成功，设备重启中...';msg('固件升级成功，即将重启');setTimeout(()=>location.reload(),6000);}
+      else{bar.style.background='#ef4444';tip.textContent='升级失败: '+(r.error||xhr.status);msg('升级失败',true);}
+    }catch(e){tip.textContent='响应异常: HTTP '+xhr.status;msg('升级失败',true);}
+  };
+  xhr.onerror=()=>{btn.disabled=false;bar.style.background='#ef4444';tip.textContent='网络中断，上传失败';msg('上传失败',true);};
+  const fd=new FormData();fd.append('firmware',f,f.name);xhr.send(fd);
+}
 loadStatus(true);setInterval(()=>loadStatus(false),3000);
 </script>
 </body>
@@ -286,6 +325,7 @@ static void handleApiStatus() {
     json += "\"uart_rx\":" + String((unsigned long)sessionGetUartRxTotal()) + ",";
     json += "\"uart_tx\":" + String((unsigned long)sessionGetUartTxTotal()) + ",";
     json += "\"fw\":\"" + String(WLE_FW_VERSION) + "\",";
+    json += "\"free_ota\":" + String((unsigned long)ESP.getFreeSketchSpace()) + ",";
     json += "\"free_heap\":" + String((unsigned long)ESP.getFreeHeap());
     json += "}";
     s_server.send(200, "application/json; charset=utf-8", json);
@@ -375,12 +415,67 @@ static void handleApiSaveDevice() {
     s_server.send(200, "application/json", "{\"ok\":true}");
 }
 
+static void handleApOtaUpload() {
+    HTTPUpload& upload = s_server.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+        s_apOtaOk = false;
+        s_apOtaErr = "";
+        uint32_t freeSp = ESP.getFreeSketchSpace();
+        uint32_t maxSpace = (freeSp > 0x1000) ? ((freeSp - 0x1000) & 0xFFFFF000UL) : 0;
+        if (maxSpace < 65536UL) {
+            s_apOtaErr = "可用 OTA 空间不足（512KB 模块不支持无线升级）";
+            return;
+        }
+        Update.clearError();
+        if (!Update.begin(maxSpace, U_FLASH)) {
+            s_apOtaErr = Update.getErrorString();
+        }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (!s_apOtaErr.isEmpty()) return;
+        if (upload.totalSize == 0 && upload.currentSize > 0 && upload.buf[0] != 0xE9) {
+            s_apOtaErr = "无效固件文件（需上传 ESP8266 .bin）";
+            Update.end(false);
+            return;
+        }
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+            s_apOtaErr = Update.getErrorString();
+            Update.end(false);
+        }
+        yield();
+    } else if (upload.status == UPLOAD_FILE_END) {
+        if (s_apOtaErr.isEmpty()) {
+            if (Update.end(true)) {
+                s_apOtaOk = true;
+            } else {
+                s_apOtaErr = Update.getErrorString();
+            }
+        }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        Update.end(false);
+        s_apOtaErr = "上传已中断";
+    }
+}
+
+static void handleApOtaDone() {
+    if (s_apOtaOk) {
+        s_server.send(200, "application/json; charset=utf-8",
+                      "{\"ok\":true,\"msg\":\"固件更新成功，设备即将重启...\"}");
+        delay(250);
+        ESP.restart();
+    } else {
+        String err = s_apOtaErr.isEmpty() ? String("未知错误") : s_apOtaErr;
+        s_server.send(400, "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"" + jsonEscape(err.c_str()) + "\"}");
+    }
+}
+
 void webPortalInit() {
     s_server.on("/", HTTP_GET, handleRoot);
     s_server.on("/api/status", HTTP_GET, handleApiStatus);
     s_server.on("/api/scan", HTTP_GET, handleApiScan);
     s_server.on("/api/save_wifi", HTTP_POST, handleApiSaveWifi);
     s_server.on("/api/save_device", HTTP_POST, handleApiSaveDevice);
+    s_server.on("/api/ota", HTTP_POST, handleApOtaDone, handleApOtaUpload);
     s_server.on("/api/kick", HTTP_POST, []() {
         sessionForceRelease();
         s_server.send(200, "application/json", "{\"ok\":true}");
@@ -421,4 +516,484 @@ void webPortalStop() {
 
 void webPortalLoop() {
     if (s_portalStarted) s_server.handleClient();
+}
+
+// ============================================================================
+// Lightweight STA-mode HTTP Admin Portal (multiplexed onto TCP :3240)
+// Runs with zero extra lwIP listen PCBs while connected to a router so users
+// can change WiFi, rename the device, or re-enter AP provisioning anytime.
+// ============================================================================
+static String htmlEscape(const char* s) {
+    String out;
+    while (s && *s) {
+        char c = *s++;
+        if (c == '&')      out += F("&amp;");
+        else if (c == '<') out += F("&lt;");
+        else if (c == '>') out += F("&gt;");
+        else if (c == '"') out += F("&quot;");
+        else               out += c;
+    }
+    return out;
+}
+
+static int hexVal(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static String urlDecode(const String& in) {
+    String out;
+    out.reserve(in.length());
+    for (size_t i = 0; i < in.length(); ++i) {
+        char c = in[i];
+        if (c == '+') {
+            out += ' ';
+        } else if (c == '%' && i + 2 < in.length()) {
+            int hi = hexVal(in[i + 1]);
+            int lo = hexVal(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out += (char)((hi << 4) | lo);
+                i += 2;
+            } else {
+                out += c;
+            }
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+static bool extractFormArg(const String& body, const char* key, String& outVal) {
+    String prefix = String(key) + "=";
+    int pos = 0;
+    while (pos <= (int)body.length()) {
+        int amp = body.indexOf('&', pos);
+        int end = (amp < 0) ? (int)body.length() : amp;
+        String pair = body.substring(pos, end);
+        if (pair.startsWith(prefix)) {
+            outVal = urlDecode(pair.substring(prefix.length()));
+            return true;
+        }
+        if (amp < 0) break;
+        pos = amp + 1;
+    }
+    return false;
+}
+
+static void sendStaHttpResp(WiFiClient& client, const char* statusLine,
+                            const char* contentType, const String& body,
+                            const char* extraHeader = nullptr) {
+    String hdr;
+    hdr.reserve(160);
+    hdr += F("HTTP/1.1 ");
+    hdr += statusLine;
+    hdr += F("\r\nContent-Type: ");
+    hdr += contentType;
+    if (extraHeader && extraHeader[0]) {
+        hdr += F("\r\n");
+        hdr += extraHeader;
+    }
+    hdr += F("\r\nContent-Length: ");
+    hdr += String(body.length());
+    hdr += F("\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n");
+    client.write((const uint8_t*)hdr.c_str(), hdr.length());
+    if (body.length() > 0) {
+        client.write((const uint8_t*)body.c_str(), body.length());
+    }
+}
+
+static String staMsgPage(const String& title, const String& text, bool autoHome) {
+    String h;
+    h.reserve(640);
+    h += F("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1'>");
+    if (autoHome) h += F("<meta http-equiv='refresh' content='1;url=/'>");
+    h += F("<title>");
+    h += htmlEscape(title.c_str());
+    h += F("</title><style>body{background:#0f172a;color:#f8fafc;"
+           "font-family:sans-serif;padding:28px;max-width:480px;margin:0 auto}"
+           ".c{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:20px}"
+           "a{color:#60a5fa}</style></head><body><div class='c'><h3>");
+    h += htmlEscape(title.c_str());
+    h += F("</h3><p>");
+    h += text;
+    h += F("</p><p style='margin-top:14px'><a href='/'>返回管理后台</a></p></div></body></html>");
+    return h;
+}
+
+static String buildStaHomePage() {
+    String h;
+    h.reserve(2400);
+    h += F("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+           "<title>ESP-WLE-Debug 轻量后台</title>"
+           "<style>"
+           "body{background:#0f172a;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Microsoft YaHei',sans-serif;padding:16px;max-width:520px;margin:0 auto;line-height:1.45}"
+           ".c{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:15px;margin-bottom:13px}"
+           "h2{margin:0 0 8px;font-size:1.12rem}h3{margin:0 0 10px;font-size:0.96rem;color:#e2e8f0}"
+           ".kv{font-size:0.86rem;color:#cbd5e1;display:grid;grid-template-columns:88px 1fr;gap:4px 8px}"
+           ".k{color:#94a3b8}label{display:block;font-size:0.82rem;color:#94a3b8;margin:8px 0 4px}"
+           "input{width:100%;box-sizing:border-box;padding:8px 10px;background:#0f172a;border:1px solid #334155;border-radius:8px;color:#fff;font-size:0.92rem}"
+           "button{margin-top:10px;padding:8px 14px;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:0.88rem}"
+           ".p{background:#3b82f6;color:#fff}.s{background:#334155;color:#f1f5f9}.w{background:#d97706;color:#fff}.d{background:#b91c1c;color:#fff}"
+           ".row{display:flex;flex-wrap:wrap;gap:8px}.row form{margin:0}"
+           ".tip{font-size:0.78rem;color:#94a3b8;margin-top:8px}"
+           "</style></head><body>"
+           "<div class='c'><h2>ESP-WLE-Debug 轻量后台 <span style='font-size:.78rem;color:#10b981'>STA 在线</span></h2><div class='kv'>");
+    h += F("<span class='k'>设备名称</span><span>"); h += htmlEscape(g_config.device_name);
+    h += F("</span><span class='k'>当前 IP</span><span>"); h += wifiGetActiveIP();
+    h += F("</span><span class='k'>当前 WiFi</span><span>"); h += htmlEscape(g_config.wifi_ssid);
+    h += F(" ("); h += String((int)wifiGetRSSI()); h += F(" dBm)</span><span class='k'>MAC 地址</span><span>");
+    h += configGetFullMac();
+    h += F("</span><span class='k'>客户端状态</span><span>");
+    h += sessionIsBusy() ? (String(F("已锁定: ")) + htmlEscape(sessionGetOwnerName())) : String(F("空闲"));
+    h += F("</span><span class='k'>固件 / 内存</span><span>");
+    h += String(WLE_FW_VERSION); h += F(" / "); h += String((unsigned long)ESP.getFreeHeap()); h += F(" B</span></div>"
+           "<div class='tip'>提示：本页复用 :3240 端口，不影响上位机调试与串口透传。</div></div>");
+
+    h += F("<div class='c'><h3>重新配置 WiFi</h3><form method='POST' action='/wifi'>"
+           "<label>WiFi 名称 (SSID，仅 2.4GHz)</label><input name='ssid' value='");
+    h += htmlEscape(g_config.wifi_ssid);
+    h += F("' maxlength='32' required><label>WiFi 密码 (开放网络留空)</label>"
+           "<input name='pass' type='password' maxlength='64' placeholder='输入新密码'>"
+           "<button class='p' type='submit'>保存并重连新 WiFi</button></form></div>");
+
+    h += F("<div class='c'><h3>设备名称</h3><form method='POST' action='/name'>"
+           "<label>名称 (局域网搜索与 AP 热点名)</label><input name='name' value='");
+    h += htmlEscape(g_config.device_name);
+    h += F("' maxlength='30' required><button class='s' type='submit'>保存名称</button></form></div>");
+
+    uint32_t freeSp = ESP.getFreeSketchSpace();
+    uint32_t freeKb = (freeSp > 0x1000) ? (((freeSp - 0x1000) & 0xFFFFF000UL) / 1024UL) : 0;
+    h += F("<div class='c'><h3>在线升级固件 (.bin OTA)</h3>"
+           "<div class='tip' style='margin:0 0 8px'>可用 OTA 空间：");
+    h += String(freeKb);
+    h += F(" KB。ESP-01/01S 选 firmware-esp01_1m.bin，ESP-12E 选 firmware-esp12e.bin。</div>"
+           "<input id='of' type='file' accept='.bin'>"
+           "<div style='height:8px;background:#0f172a;border-radius:99px;overflow:hidden;border:1px solid #334155;margin-top:8px'>"
+           "<div id='ob' style='height:100%;width:0%;background:#3b82f6'></div></div>"
+           "<div id='om' class='tip'>升级期间请勿断电，完成后自动重启。</div>"
+           "<button class='p' id='obtn' type='button' onclick='upOta()'>上传并升级</button></div>");
+
+    h += F("<div class='c'><h3>快捷操作</h3><div class='row'>"
+           "<form method='POST' action='/ap'><button class='w' type='submit'>进入 AP 配网模式 (192.168.4.1)</button></form>"
+           "<form method='POST' action='/kick'><button class='s' type='submit'>释放客户端占用</button></form>"
+           "<form method='POST' action='/reboot'><button class='s' type='submit'>重启设备</button></form>"
+           "<form method='POST' action='/reset' onsubmit=\"return confirm('确定清空 WiFi 与配置并恢复出厂？');\">"
+           "<button class='d' type='submit'>恢复出厂设置</button></form></div></div>"
+           "<script>function upOta(){var f=document.getElementById('of').files[0];if(!f){alert('请选择 .bin 文件');return;}"
+           "var b=document.getElementById('obtn'),r=document.getElementById('ob'),m=document.getElementById('om');"
+           "b.disabled=true;r.style.width='0%';r.style.background='#3b82f6';m.textContent='准备上传...';"
+           "var x=new XMLHttpRequest();x.open('POST','/ota',true);x.setRequestHeader('Content-Type','application/octet-stream');"
+           "x.upload.onprogress=function(e){if(e.lengthComputable){var p=Math.round(e.loaded*100/e.total);r.style.width=p+'%';m.textContent='正在上传 '+p+'%...';}};"
+           "x.onload=function(){b.disabled=false;try{var d=JSON.parse(x.responseText);"
+           "if(x.status===200&&d.ok){r.style.width='100%';r.style.background='#10b981';m.textContent=d.msg||'升级成功，重启中...';setTimeout(function(){location.reload();},6000);}"
+           "else{r.style.background='#ef4444';m.textContent='失败: '+(d.error||x.status);}}"
+           "catch(e){r.style.background='#ef4444';m.textContent='响应异常 HTTP '+x.status;}};"
+           "x.onerror=function(){b.disabled=false;r.style.background='#ef4444';m.textContent='网络中断，升级失败';};"
+           "x.send(f);}</script></body></html>");
+    return h;
+}
+
+static void handleStaOtaUpload(WiFiClient& client, uint8_t* buf, size_t hdrEnd,
+                               size_t totalBuffered, size_t bufCap, uint32_t contentLen) {
+    uint32_t freeSp = ESP.getFreeSketchSpace();
+    uint32_t freeSpace = (freeSp > 0x1000) ? ((freeSp - 0x1000) & 0xFFFFF000UL) : 0;
+    if (contentLen < 4096UL) {
+        sendStaHttpResp(client, "400 Bad Request", "application/json; charset=utf-8",
+                        F("{\"ok\":false,\"error\":\"固件文件过小或无效\"}"));
+        client.flush();
+        return;
+    }
+    if (freeSpace < 65536UL || contentLen > freeSpace) {
+        String err = String(F("{\"ok\":false,\"error\":\"可用 OTA 空间不足 (需要 ")) +
+                     String(contentLen / 1024UL) + F(" KB, 可用 ") +
+                     String(freeSpace / 1024UL) + F(" KB)\"}");
+        sendStaHttpResp(client, "400 Bad Request", "application/json; charset=utf-8", err);
+        client.flush();
+        return;
+    }
+
+    size_t preLen = (totalBuffered > hdrEnd) ? (totalBuffered - hdrEnd) : 0;
+    if (preLen > 0) {
+        memmove(buf, buf + hdrEnd, preLen);
+    }
+
+    // Ensure at least the first byte is available to verify the ESP8266 0xE9 magic.
+    uint32_t lastActivityMs = millis();
+    while (preLen == 0 && (millis() - lastActivityMs < 3000UL)) {
+        int av = client.available();
+        if (av > 0) {
+            int n = client.read(buf, av < (int)bufCap ? av : (int)bufCap);
+            if (n > 0) {
+                preLen = (size_t)n;
+                lastActivityMs = millis();
+                break;
+            }
+        }
+        if (!client.connected()) break;
+        yield();
+    }
+
+    if (preLen == 0 || buf[0] != 0xE9) {
+        sendStaHttpResp(client, "400 Bad Request", "application/json; charset=utf-8",
+                        F("{\"ok\":false,\"error\":\"无效固件文件（需上传 ESP8266 .bin）\"}"));
+        client.flush();
+        return;
+    }
+
+    Update.clearError();
+    if (!Update.begin(contentLen, U_FLASH)) {
+        String err = String(F("{\"ok\":false,\"error\":\"")) +
+                     jsonEscape(Update.getErrorString().c_str()) + F("\"}");
+        sendStaHttpResp(client, "500 Internal Server Error", "application/json; charset=utf-8", err);
+        client.flush();
+        return;
+    }
+
+    uint32_t written = 0;
+    if (Update.write(buf, preLen) != preLen) {
+        String err = String(F("{\"ok\":false,\"error\":\"")) +
+                     jsonEscape(Update.getErrorString().c_str()) + F("\"}");
+        Update.end(false);
+        sendStaHttpResp(client, "500 Internal Server Error", "application/json; charset=utf-8", err);
+        client.flush();
+        return;
+    }
+    written += (uint32_t)preLen;
+    yield();
+
+    lastActivityMs = millis();
+    while (written < contentLen) {
+        uint32_t remain = contentLen - written;
+        int av = client.available();
+        if (av > 0) {
+            size_t toRead = (size_t)av;
+            if (toRead > bufCap) toRead = bufCap;
+            if (toRead > remain) toRead = (size_t)remain;
+            int n = client.read(buf, toRead);
+            if (n > 0) {
+                if (Update.write(buf, (size_t)n) != (size_t)n) {
+                    String err = String(F("{\"ok\":false,\"error\":\"")) +
+                                 jsonEscape(Update.getErrorString().c_str()) + F("\"}");
+                    Update.end(false);
+                    sendStaHttpResp(client, "500 Internal Server Error", "application/json; charset=utf-8", err);
+                    client.flush();
+                    return;
+                }
+                written += (uint32_t)n;
+                lastActivityMs = millis();
+                yield();
+                continue;
+            }
+        }
+        if (!client.connected() && client.available() <= 0) break;
+        if (millis() - lastActivityMs > 15000UL) break;
+        yield();
+    }
+
+    if (written == contentLen && Update.end(false)) {
+        sendStaHttpResp(client, "200 OK", "application/json; charset=utf-8",
+                        F("{\"ok\":true,\"msg\":\"固件升级成功，设备即将重启...\"}"));
+        client.flush();
+        client.stop();
+        delay(250);
+        ESP.restart();
+        return;
+    }
+
+    String errMsg = (written < contentLen) ? String("上传超时或连接中断") : Update.getErrorString();
+    Update.end(false);
+    String err = String(F("{\"ok\":false,\"error\":\"")) + jsonEscape(errMsg.c_str()) + F("\"}");
+    sendStaHttpResp(client, "500 Internal Server Error", "application/json; charset=utf-8", err);
+    client.flush();
+}
+
+void webPortalHandleStaHttp(WiFiClient& client, uint8_t* buf, size_t initialLen, size_t bufCap) {
+    if (bufCap < 16) return;
+    size_t len = (initialLen < bufCap - 1) ? initialLen : (bufCap - 1);
+    buf[len] = '\0';
+
+    int hdrEnd = -1;
+    uint32_t contentLen = 0;
+    uint32_t startMs = millis();
+
+    // Phase 1: read HTTP headers only (do not cap Content-Length yet so /ota can stream)
+    while (millis() - startMs < 200UL) {
+        char* sep = strstr((char*)buf, "\r\n\r\n");
+        if (sep) {
+            hdrEnd = (int)(sep - (char*)buf) + 4;
+            const char* cl = strstr((char*)buf, "Content-Length:");
+            if (!cl) cl = strstr((char*)buf, "content-length:");
+            if (cl && cl < sep) {
+                long parsed = strtol(cl + 15, nullptr, 10);
+                contentLen = (parsed > 0) ? (uint32_t)parsed : 0;
+            }
+            break;
+        }
+        int av = client.available();
+        if (av > 0 && len < bufCap - 1) {
+            int space = (int)(bufCap - 1 - len);
+            int n = client.read(buf + len, av < space ? av : space);
+            if (n > 0) {
+                len += (size_t)n;
+                buf[len] = '\0';
+                continue;
+            }
+        }
+        if (!client.connected()) break;
+        yield();
+    }
+
+    String reqLine;
+    char* nl = strstr((char*)buf, "\r\n");
+    if (nl) {
+        *nl = '\0';
+        reqLine = String((const char*)buf);
+        *nl = '\r';
+    } else {
+        reqLine = String((const char*)buf);
+    }
+
+    int sp1 = reqLine.indexOf(' ');
+    int sp2 = (sp1 >= 0) ? reqLine.indexOf(' ', sp1 + 1) : -1;
+    String method = (sp1 > 0) ? reqLine.substring(0, sp1) : String("GET");
+    String path = (sp1 >= 0 && sp2 > sp1) ? reqLine.substring(sp1 + 1, sp2) : String("/");
+    int q = path.indexOf('?');
+    if (q >= 0) path = path.substring(0, q);
+
+    // Streaming OTA upload handler (never buffers whole .bin in RAM)
+    if (method == "POST" && path == "/ota") {
+        if (hdrEnd < 0) {
+            sendStaHttpResp(client, "400 Bad Request", "application/json; charset=utf-8",
+                            F("{\"ok\":false,\"error\":\"请求头不完整\"}"));
+            client.flush();
+            return;
+        }
+        handleStaOtaUpload(client, buf, (size_t)hdrEnd, len, bufCap, contentLen);
+        return;
+    }
+
+    // Phase 2: read remaining body for small form POSTs (capped at 512 B)
+    if (hdrEnd > 0 && contentLen > 0) {
+        uint32_t formCap = (contentLen > 512U) ? 512U : contentLen;
+        uint32_t bodyStartMs = millis();
+        while ((int)len < hdrEnd + (int)formCap && len < bufCap - 1 && (millis() - bodyStartMs < 180UL)) {
+            int av = client.available();
+            if (av > 0) {
+                int space = (int)(bufCap - 1 - len);
+                int n = client.read(buf + len, av < space ? av : space);
+                if (n > 0) {
+                    len += (size_t)n;
+                    buf[len] = '\0';
+                    continue;
+                }
+            }
+            if (!client.connected()) break;
+            yield();
+        }
+    }
+
+    String body;
+    if (hdrEnd > 0 && (int)len > hdrEnd) {
+        body = String((const char*)(buf + hdrEnd));
+    }
+
+    if (method == "GET" && path == "/favicon.ico") {
+        client.print(F("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"));
+        client.flush();
+        return;
+    }
+
+    if (method == "POST" && path == "/wifi") {
+        String ssid, pass;
+        if (extractFormArg(body, "ssid", ssid)) {
+            ssid.trim();
+            strncpy(g_config.wifi_ssid, ssid.c_str(), sizeof(g_config.wifi_ssid) - 1);
+            g_config.wifi_ssid[sizeof(g_config.wifi_ssid) - 1] = '\0';
+        }
+        if (extractFormArg(body, "pass", pass)) {
+            strncpy(g_config.wifi_pass, pass.c_str(), sizeof(g_config.wifi_pass) - 1);
+            g_config.wifi_pass[sizeof(g_config.wifi_pass) - 1] = '\0';
+        }
+        configSave();
+        String msg = String(F("已保存新 WiFi：<b>")) + htmlEscape(g_config.wifi_ssid) +
+                     F("</b>，正在尝试连接（20 秒连不上将自动开启 AP 配网热点 192.168.4.1）。");
+        sendStaHttpResp(client, "200 OK", "text/html; charset=utf-8", staMsgPage("正在重连 WiFi", msg, false));
+        client.flush();
+        client.stop();
+        delay(80);
+        wifiTriggerReconnect();
+        return;
+    }
+
+    if (method == "POST" && path == "/name") {
+        String name;
+        if (extractFormArg(body, "name", name)) {
+            name.trim();
+            if (name.length() > 0) {
+                strncpy(g_config.device_name, name.c_str(), sizeof(g_config.device_name) - 1);
+                g_config.device_name[sizeof(g_config.device_name) - 1] = '\0';
+                configSanitize();
+                configSave();
+            }
+        }
+        sendStaHttpResp(client, "200 OK", "text/html; charset=utf-8",
+                        staMsgPage("已保存", F("设备名称已更新，正在返回..."), true));
+        client.flush();
+        return;
+    }
+
+    if (method == "POST" && path == "/ap") {
+        String msg = String(F("设备正在切换到 AP 配网模式。请连接无密码热点 <b>")) +
+                     htmlEscape(g_config.device_name) +
+                     F("</b>，然后浏览器打开 <b>http://192.168.4.1</b> 进行完整配网。");
+        sendStaHttpResp(client, "200 OK", "text/html; charset=utf-8",
+                        staMsgPage("已进入 AP 配网模式", msg, false));
+        client.flush();
+        client.stop();
+        delay(80);
+        wifiEnterApProvisioning();
+        return;
+    }
+
+    if (method == "POST" && path == "/kick") {
+        sessionForceRelease();
+        sendStaHttpResp(client, "303 See Other", "text/plain; charset=utf-8", "", "Location: /");
+        client.flush();
+        return;
+    }
+
+    if (method == "POST" && path == "/reboot") {
+        sendStaHttpResp(client, "200 OK", "text/html; charset=utf-8",
+                        staMsgPage("正在重启", F("设备正在重启，请稍候重新刷新页面。"), false));
+        client.flush();
+        client.stop();
+        delay(150);
+        ESP.restart();
+        return;
+    }
+
+    if (method == "POST" && path == "/reset") {
+        configResetFactory();
+        sendStaHttpResp(client, "200 OK", "text/html; charset=utf-8",
+                        staMsgPage("已恢复出厂", F("配置已清空并正在重启，20 秒后将发射无密码配网热点。"), false));
+        client.flush();
+        client.stop();
+        delay(150);
+        ESP.restart();
+        return;
+    }
+
+    if (method == "HEAD") {
+        client.print(F("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"));
+        client.flush();
+        return;
+    }
+
+    sendStaHttpResp(client, "200 OK", "text/html; charset=utf-8", buildStaHomePage());
+    client.flush();
 }

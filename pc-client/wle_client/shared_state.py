@@ -27,7 +27,7 @@ class WleSharedState(ctypes.Structure):
         ("target_ipv4_host_order", ctypes.c_uint32),
         ("target_ip_str", ctypes.c_char * 24),
         ("dap_port", ctypes.c_uint16),
-        ("reserved0", ctypes.c_uint16),
+        ("swd_clock_cap_khz", ctypes.c_uint16),
         ("session_token", ctypes.c_uint32),
         ("device_name", ctypes.c_char * 32),
         ("keil_pid", ctypes.c_uint32),
@@ -53,6 +53,7 @@ class KeilTelemetry:
     device_name: str = ""
     target_ip: str = ""
     dap_port: int = 3240
+    swd_clock_cap_khz: int = 0
     keil_pid: int = 0
     session_active: bool = False
     stage: int = 0
@@ -157,16 +158,28 @@ class SharedStateMemory:
         return self._state
 
     def publish_session(
-        self, ip: str, dap_port: int, device_name: str, session_token: int
+        self,
+        ip: str,
+        dap_port: int,
+        device_name: str,
+        session_token: int,
+        swd_clock_cap_hz: int | None = None,
     ) -> None:
         state = self.state
         state.magic = WLE_MAGIC_SHM
         state.struct_size = SHARED_STATE_SIZE
         state.target_ip_str = ip.encode("utf-8", errors="replace")[:23]
         state.dap_port = int(dap_port)
+        if swd_clock_cap_hz is not None:
+            state.swd_clock_cap_khz = max(0, min(65535, int(swd_clock_cap_hz) // 1000))
         state.device_name = device_name.encode("utf-8", errors="replace")[:31]
         state.session_token = int(session_token) & 0xFFFFFFFF
         state.client_connected = 1
+
+    def set_swd_clock_cap_hz(self, hz: int) -> None:
+        if self._state is None:
+            return
+        self._state.swd_clock_cap_khz = max(0, min(65535, int(hz) // 1000))
 
     def clear_session(self) -> None:
         if self._state is None:
@@ -187,6 +200,7 @@ class SharedStateMemory:
                 "utf-8", errors="replace"
             ),
             dap_port=int(state.dap_port),
+            swd_clock_cap_khz=int(state.swd_clock_cap_khz),
             keil_pid=int(state.keil_pid),
             session_active=bool(state.keil_session_active),
             stage=int(state.keil_stage),

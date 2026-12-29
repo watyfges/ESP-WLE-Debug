@@ -34,6 +34,7 @@ class DevicesPage(ScrollPage):
     connect_requested = Signal(object)
     manual_connect_requested = Signal(str)
     disconnect_requested = Signal()
+    portal_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -189,6 +190,12 @@ class DevicesPage(ScrollPage):
         session_layout.addStretch(1)
         disconnect_row = QHBoxLayout()
         disconnect_row.addStretch(1)
+        self.portal_button = QPushButton("打开后台")
+        self.portal_button.setProperty("kind", "soft")
+        self.portal_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.portal_button.setToolTip("在浏览器打开当前调试器的 Web 管理后台（重新配网/改名）")
+        self.portal_button.clicked.connect(self.portal_requested.emit)
+        disconnect_row.addWidget(self.portal_button)
         self.disconnect_button = QPushButton("断开连接")
         self.disconnect_button.setProperty("kind", "danger")
         self.disconnect_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -379,6 +386,7 @@ class DevicesPage(ScrollPage):
         self.connect_button.setText(
             "已连接" if connected else ("连接所选设备" if available else "选择空闲设备")
         )
+        self.portal_button.setEnabled(connected)
         self.disconnect_button.setEnabled(connected and not self._busy)
         self.manual_ip.setEnabled(not connected and not self._busy)
         self.manual_button.setEnabled(not connected and not self._busy)

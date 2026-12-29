@@ -98,6 +98,10 @@ void wifiTriggerReconnect() {
     startStaAttempt();
 }
 
+void wifiEnterApProvisioning() {
+    enterProvisioningApMode();
+}
+
 void ledNotifyActivity() {
     s_lastActivityMs = millis();
 }

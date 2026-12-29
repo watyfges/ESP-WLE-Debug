@@ -19,6 +19,8 @@ FLASH_KEYR = 0x40022004
 FLASH_SR = 0x4002200C
 FLASH_CR = 0x40022010
 FLASH_AR = 0x40022014
+RCC_CR = 0x40021000
+DBGMCU_CR = 0xE0042004
 
 STM32F1_DEV_IDS = {0x410, 0x412, 0x414, 0x430, 0x418, 0x420, 0x428}
 
@@ -156,6 +158,7 @@ def _call_flm_function(
         14: bkpt_lr | 1,
         15: fn_addr | 1,
         16: 0x01000000,
+        20: 1,  # PRIMASK=1: block pending IRQs while running Flash stub/FLM
     }
     for register, value in wanted.items():
         if not swd.write_core_reg(register, value):
@@ -184,13 +187,30 @@ def _flash_builtin_stm32f1(
     for segment in image.segments:
         seg_end = segment.base_addr + len(segment.data)
         if segment.base_addr < flash_base or seg_end > flash_end:
+            extra = ""
+            if chip.dev_id == 0x410 and chip.flash_kb == 64:
+                extra = "；若芯片实际为 128KB 扩容片，请改选 Keil FLM · STM32F10x_128.FLM"
             raise FlashError(
                 "固件地址范围超出目标芯片 Flash 容量 "
-                f"(0x{flash_base:08X}–0x{flash_end:08X})，请检查 BIN 起始地址"
+                f"(0x{flash_base:08X}–0x{flash_end:08X})，请检查 BIN 起始地址{extra}"
             )
 
     if not swd.halt_core():
         raise FlashError("无法暂停 STM32 内核")
+
+    # Best-effort: freeze IWDG/WWDG while halted so watchdogs cannot reset mid-flash.
+    dbgmcu = swd.read_mem32(DBGMCU_CR)
+    if dbgmcu is not None:
+        swd.write_mem32(DBGMCU_CR, dbgmcu | 0x00000300)
+
+    # STM32F1 Flash controller requires HSI (8 MHz) to be running.
+    rcc_cr = swd.read_mem32(RCC_CR)
+    if rcc_cr is not None and (rcc_cr & 0x01) == 0:
+        swd.write_mem32(RCC_CR, rcc_cr | 0x01)
+        for _ in range(10):
+            if ((swd.read_mem32(RCC_CR) or 0) & 0x02) != 0:
+                break
+            time.sleep(0.002)
 
     try:
         cr = swd.read_mem32(FLASH_CR)
@@ -273,6 +293,15 @@ def _flash_builtin_stm32f1(
                     FLASH_SR,
                     3000,
                 )
+                sr = swd.read_mem32(FLASH_SR)
+                if sr is not None and (sr & 0x14):
+                    swd.write_mem32(FLASH_SR, 0x34)
+                    raise FlashError(
+                        f"STM32 Flash 编程错误 @ 0x{destination:08X} "
+                        f"(SR=0x{sr:02X}，可能写保护或页未擦除)"
+                    )
+                if sr is not None and (sr & 0x20):
+                    swd.write_mem32(FLASH_SR, 0x20)
                 written_total += len(chunk)
                 position += len(chunk)
                 seconds = max(0.001, time.monotonic() - started)
@@ -285,8 +314,9 @@ def _flash_builtin_stm32f1(
                     progress,
                 )
     finally:
-        # Best effort: never leave the target flash controller unlocked.
+        # Best effort: clear PG and never leave the target flash controller unlocked.
         try:
+            swd.write_mem32(FLASH_CR, 0x00)
             swd.write_mem32(FLASH_CR, 0x80)
         except Exception:
             pass
@@ -319,14 +349,23 @@ def _safe_uninit(
 
 def _verify_image(swd: SwdClient, image: FirmwareImage, job: FlashJob) -> None:
     verified = 0
+    prev_clock = swd.negotiated_clock_hz
     for segment in image.segments:
         position = 0
         while position < len(segment.data):
             chunk = segment.data[position : position + 1024]
             address = segment.base_addr + position
-            read_back = swd.read_bytes(address, len(chunk))
+            read_back = swd.read_bytes(address, len(chunk), max_chunk_words=128)
+            if swd.negotiated_clock_hz != prev_clock:
+                job.add_log(
+                    f"[校验] 检测到回读干扰，已自动降频至 {swd.negotiated_clock_hz // 1000} kHz 并缩小分块重试"
+                )
+                prev_clock = swd.negotiated_clock_hz
             if read_back is None:
-                raise FlashError("校验回读 Flash 数据失败")
+                detail = swd.last_error or "未知错误"
+                raise FlashError(
+                    f"校验回读 Flash 数据失败 @ 0x{address:08X}（{detail}）"
+                )
             if read_back != chunk:
                 for offset, (expected, actual) in enumerate(zip(chunk, read_back)):
                     if expected != actual:
@@ -361,6 +400,8 @@ def execute_wireless_flash_job(
     verify_after: bool,
     reset_run_after: bool,
     job: FlashJob,
+    clock_hz: int = 0,
+    reset_before_flash: bool = True,
 ) -> bool:
     """Connect, identify, erase/program/verify/reset. Always finishes ``job`` safely."""
     job.begin()
@@ -379,10 +420,23 @@ def execute_wireless_flash_job(
         job.set_stage("正在建立无线 SWD 连接...", 0.05)
         swd = SwdClient()
         swd.connect_tcp(esp_ip, dap_port)
-        chip = swd.inspect_target_chip()
+        chip = swd.inspect_target_chip(clock_hz=clock_hz)
         if not chip.detected:
             raise FlashError(chip.status_msg)
+        job.add_log(f"[SWD] 已建立连接，SWD 时钟 {chip.swd_clock_hz // 1000} kHz")
         job.add_log(f"[芯片] 识别到: {chip.chip_family} | 内核: {chip.core_name}")
+
+        if reset_before_flash:
+            job.set_stage("正在执行两线软复位停机...", 0.06)
+            if swd.reset_and_halt():
+                job.add_log(
+                    "[复位] 已执行两线软复位停机 (VC_CORERESET)，已暂停目标外设与 DMA"
+                )
+            else:
+                job.add_log(
+                    "[警告] 目标未响应两线软复位停机，已回退到常规暂停内核模式"
+                )
+                swd.halt_core()
 
         if not flm_path:
             if chip.dev_id not in STM32F1_DEV_IDS:

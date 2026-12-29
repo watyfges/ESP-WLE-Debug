@@ -26,6 +26,17 @@ DP_IDCODE = 0x00
 DP_CTRLSTAT = 0x04
 DP_SELECT = 0x08
 
+SWD_CLOCK_AUTO = 0
+SWD_AUTO_CLOCK_LADDER: tuple[int, ...] = (1_000_000, 400_000, 100_000, 50_000)
+
+_SWJ_JTAG_TO_SWD_SEQ = (
+    bytes((0x12, 136))
+    + b"\xFF" * 7
+    + b"\x9E\xE7"
+    + b"\xFF" * 7
+    + b"\x00"
+)
+
 
 class SwdError(RuntimeError):
     """A user-presentable SWD / CMSIS-DAP error."""
@@ -47,6 +58,7 @@ class TargetChipInfo:
     sram_kb: int = 20
     uid_str: str = "-"
     flm_hint: str = ""
+    swd_clock_hz: int = 0
     status_msg: str = "请连接设备后点击「识别芯片」"
 
 
@@ -135,11 +147,17 @@ class SwdClient:
     def __init__(self) -> None:
         self._sock: socket.socket | None = None
         self._cached_csw = 0
+        self._clock_hz: int = 1_000_000
         self._exchange_lock = threading.RLock()
+        self.last_error: str = ""
 
     @property
     def is_open(self) -> bool:
         return self._sock is not None
+
+    @property
+    def negotiated_clock_hz(self) -> int:
+        return self._clock_hz
 
     def connect_tcp(self, ip: str, port: int = 3240, timeout: float = 2.0) -> None:
         self.close_tcp()
@@ -156,7 +174,7 @@ class SwdClient:
             ) from exc
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.settimeout(4.0)
+            sock.settimeout(6.0)
             self._sock = sock
             self._cached_csw = 0
         except OSError as exc:
@@ -240,38 +258,29 @@ class SwdClient:
         response = self.dap_exchange(request)
         return bool(response and len(response) >= 3 and response[1] == 1 and response[2] == 1)
 
-    def init_swd_and_ap(self, clock_hz: int = 4_000_000) -> int:
+    def _init_swd_at_clock(self, clock_hz: int) -> int | None:
         # 1. DAP_Connect (SWD)
         response = self.dap_exchange(bytes((0x02, 0x01)))
         if not response or len(response) < 2 or response[1] != 0x01:
-            raise SwdError("DAP_Connect(SWD) 失败")
+            return None
 
         # 2. DAP_SWJ_Clock
         self.dap_exchange(struct.pack("<BI", 0x11, clock_hz & 0xFFFFFFFF))
 
-        # 3. DAP_TransferConfigure: idle=0, waitRetry=200, matchRetry=200
-        self.dap_exchange(bytes((0x04, 0x00, 200, 0x00, 200, 0x00)))
+        # 3. DAP_TransferConfigure: idle=4, waitRetry=200, matchRetry=200
+        self.dap_exchange(bytes((0x04, 0x04, 200, 0x00, 200, 0x00)))
 
         # 4. DAP_SWD_Configure: 1-cycle turnaround, no data phase
         self.dap_exchange(bytes((0x13, 0x00)))
 
         # 5. Standard JTAG-to-SWD switch sequence: 136 bits
-        swj_sequence = (
-            bytes((0x12, 136))
-            + b"\xFF" * 7
-            + b"\x9E\xE7"
-            + b"\xFF" * 7
-            + b"\x00"
-        )
-        if self.dap_exchange(swj_sequence) is None:
-            raise SwdError("SWJ 切换序列发送失败")
+        if self.dap_exchange(_SWJ_JTAG_TO_SWD_SEQ) is None:
+            return None
 
         # 6. DPIDR must be readable immediately after the line reset.
         dpidr = self.dp_read(DP_IDCODE)
         if dpidr in (None, 0, 0xFFFFFFFF):
-            raise SwdError(
-                "未检测到目标芯片 SWD 响应（请检查 SWDIO / SWCLK / GND / 供电接线）"
-            )
+            return None
 
         # 7. Clear sticky errors via the firmware's custom 6-byte WriteABORT frame.
         self._clear_sticky()
@@ -288,8 +297,40 @@ class SwdClient:
         # 9. 32-bit, auto-increment single MEM-AP transfers.
         self._cached_csw = 0x23000052
         if not self.ap_write(AP_CSW, self._cached_csw):
-            raise SwdError("配置目标芯片 MEM-AP CSW 失败")
+            return None
         return dpidr
+
+    def init_swd_and_ap(self, clock_hz: int = SWD_CLOCK_AUTO) -> int:
+        if clock_hz <= 0:
+            for candidate in SWD_AUTO_CLOCK_LADDER:
+                dpidr = self._init_swd_at_clock(candidate)
+                if dpidr is not None:
+                    self._clock_hz = candidate
+                    return dpidr
+                time.sleep(0.01)
+            raise SwdError(
+                "未检测到目标芯片 SWD 响应（已自动尝试 1MHz → 50kHz；请检查 SWDIO / SWCLK / 就近 GND / 供电接线）"
+            )
+
+        dpidr = self._init_swd_at_clock(clock_hz)
+        if dpidr is None:
+            raise SwdError(
+                f"未检测到目标芯片 SWD 响应（当前 {clock_hz // 1000} kHz；建议降低 SWD 时钟或使用自动降频，并检查就近 GND）"
+            )
+        self._clock_hz = clock_hz
+        return dpidr
+
+    def resync_swd(self) -> bool:
+        if self.dap_exchange(_SWJ_JTAG_TO_SWD_SEQ) is None:
+            return False
+        dpidr = self.dp_read(DP_IDCODE)
+        if dpidr in (None, 0, 0xFFFFFFFF):
+            return False
+        self._clear_sticky()
+        self.dp_write(DP_SELECT, 0x00000000)
+        self.dp_write(DP_CTRLSTAT, 0x50000000)
+        self._cached_csw = 0x23000052
+        return self.ap_write(AP_CSW, self._cached_csw)
 
     def disconnect_swd(self) -> None:
         if self._sock is None:
@@ -302,16 +343,20 @@ class SwdClient:
             + struct.pack("<I", addr & 0xFFFFFFFF)
             + bytes((make_transfer_req_byte(True, True, AP_DRW),))
         )
-        response = self.dap_exchange(request)
-        if (
-            response is None
-            or len(response) < 7
-            or response[1] != 2
-            or response[2] != 1
-        ):
-            self._clear_sticky()
-            return None
-        return struct.unpack_from("<I", response, 3)[0]
+        for attempt in range(3):
+            response = self.dap_exchange(request)
+            if (
+                response is not None
+                and len(response) >= 7
+                and response[1] == 2
+                and response[2] == 1
+            ):
+                return struct.unpack_from("<I", response, 3)[0]
+            if attempt == 0:
+                self._clear_sticky()
+            elif attempt == 1:
+                self.resync_swd()
+        return None
 
     def write_mem32(self, addr: int, value: int) -> bool:
         request = (
@@ -320,16 +365,20 @@ class SwdClient:
             + bytes((make_transfer_req_byte(True, False, AP_DRW),))
             + struct.pack("<I", value & 0xFFFFFFFF)
         )
-        response = self.dap_exchange(request)
-        if (
-            response is None
-            or len(response) < 3
-            or response[1] != 2
-            or response[2] != 1
-        ):
-            self._clear_sticky()
-            return False
-        return True
+        for attempt in range(3):
+            response = self.dap_exchange(request)
+            if (
+                response is not None
+                and len(response) >= 3
+                and response[1] == 2
+                and response[2] == 1
+            ):
+                return True
+            if attempt == 0:
+                self._clear_sticky()
+            elif attempt == 1:
+                self.resync_swd()
+        return False
 
     def write_mem_block32(self, addr: int, words: Sequence[int]) -> bool:
         done = 0
@@ -341,8 +390,6 @@ class SwdClient:
             chunk = min(total - done, max_words, 240)
             if chunk <= 0:
                 return False
-            if not self.ap_write(AP_TAR, current):
-                return False
             request = struct.pack(
                 "<BBHB",
                 0x06,
@@ -350,42 +397,117 @@ class SwdClient:
                 chunk,
                 make_transfer_req_byte(True, False, AP_DRW),
             ) + struct.pack(f"<{chunk}I", *(words[done : done + chunk]))
-            response = self.dap_exchange(request)
-            if not response or len(response) < 4:
-                return False
-            transferred = struct.unpack_from("<H", response, 1)[0]
-            if transferred != chunk or response[3] != 0x01:
+            ok = False
+            for attempt in range(3):
+                if self.ap_write(AP_TAR, current):
+                    response = self.dap_exchange(request)
+                    if response and len(response) >= 4:
+                        transferred = struct.unpack_from("<H", response, 1)[0]
+                        if transferred == chunk and response[3] == 0x01:
+                            ok = True
+                            break
+                if attempt == 0:
+                    self._clear_sticky()
+                elif attempt == 1:
+                    self.resync_swd()
+            if not ok:
                 return False
             done += chunk
         return True
 
-    def read_mem_block32(self, addr: int, word_count: int) -> list[int] | None:
+    @staticmethod
+    def _describe_transfer_status(status: int) -> str:
+        mapping = {
+            0x01: "OK",
+            0x02: "WAIT(目标忙)",
+            0x04: "FAULT(总线故障)",
+            0x08: "ERROR(奇偶校验/协议错)",
+            0x10: "MISMATCH",
+        }
+        return mapping.get(status, f"ACK=0x{status:02X}")
+
+    def _step_down_clock(self) -> int | None:
+        for candidate in SWD_AUTO_CLOCK_LADDER:
+            if candidate < self._clock_hz:
+                self.dap_exchange(struct.pack("<BI", 0x11, candidate & 0xFFFFFFFF))
+                self._clock_hz = candidate
+                return candidate
+        return None
+
+    def read_mem_block32(
+        self, addr: int, word_count: int, *, max_chunk_words: int = 240
+    ) -> list[int] | None:
         done = 0
         output: list[int] = []
+        chunk_cap = max(1, min(240, int(max_chunk_words)))
         while done < word_count:
             current = (addr + done * 4) & 0xFFFFFFFF
             bytes_to_boundary = 0x400 - (current & 0x3FF)
             max_words = bytes_to_boundary // 4
-            chunk = min(word_count - done, max_words, 240)
-            if chunk <= 0:
+            try_chunk = min(word_count - done, max_words, chunk_cap)
+            if try_chunk <= 0:
+                self.last_error = f"无效回读块长度 @ 0x{current:08X}"
                 return None
-            if not self.ap_write(AP_TAR, current):
+
+            chunk_words: list[int] | None = None
+            last_reason = "未知错误"
+            actual_chunk = try_chunk
+            for attempt in range(4):
+                if attempt == 1:
+                    self._clear_sticky()
+                    actual_chunk = min(actual_chunk, 64)
+                    chunk_cap = min(chunk_cap, 64)
+                elif attempt == 2:
+                    self._step_down_clock()
+                    self.resync_swd()
+                    actual_chunk = min(actual_chunk, 32)
+                    chunk_cap = min(chunk_cap, 32)
+                elif attempt == 3:
+                    self._step_down_clock()
+                    self.resync_swd()
+                    actual_chunk = min(actual_chunk, 16)
+                    chunk_cap = min(chunk_cap, 16)
+
+                request = struct.pack(
+                    "<BBHB",
+                    0x06,
+                    0x00,
+                    actual_chunk,
+                    make_transfer_req_byte(True, True, AP_DRW),
+                )
+                if not self.ap_write(AP_TAR, current):
+                    last_reason = "写入 AP_TAR 失败（TCP 断开或 SWD 失步）"
+                    continue
+                response = self.dap_exchange(request)
+                if response is None:
+                    last_reason = "TCP 响应超时或连接断开"
+                    continue
+                if len(response) < 4:
+                    last_reason = f"响应过短 ({len(response)}B)"
+                    continue
+                transferred = struct.unpack_from("<H", response, 1)[0]
+                status = response[3]
+                if (
+                    transferred == actual_chunk
+                    and status == 0x01
+                    and len(response) >= 4 + actual_chunk * 4
+                ):
+                    chunk_words = list(
+                        struct.unpack_from(f"<{actual_chunk}I", response, 4)
+                    )
+                    self.last_error = ""
+                    break
+                last_reason = (
+                    f"传输不完整 ({transferred}/{actual_chunk} 字, "
+                    f"{self._describe_transfer_status(status)})"
+                )
+            if chunk_words is None:
+                self.last_error = (
+                    f"{last_reason}，当前 SWD 时钟 {self._clock_hz // 1000} kHz"
+                )
                 return None
-            request = struct.pack(
-                "<BBHB",
-                0x06,
-                0x00,
-                chunk,
-                make_transfer_req_byte(True, True, AP_DRW),
-            )
-            response = self.dap_exchange(request)
-            if not response or len(response) < 4 + chunk * 4:
-                return None
-            transferred = struct.unpack_from("<H", response, 1)[0]
-            if transferred != chunk or response[3] != 0x01:
-                return None
-            output.extend(struct.unpack_from(f"<{chunk}I", response, 4))
-            done += chunk
+            output.extend(chunk_words)
+            done += actual_chunk
         return output
 
     def write_bytes(self, addr: int, data: bytes) -> bool:
@@ -411,13 +533,17 @@ class SwdClient:
         final_words = list(struct.unpack(f"<{word_count}I", packed))
         return self.write_mem_block32(aligned_start, final_words)
 
-    def read_bytes(self, addr: int, length: int) -> bytes | None:
+    def read_bytes(
+        self, addr: int, length: int, *, max_chunk_words: int = 240
+    ) -> bytes | None:
         if length <= 0:
             return b""
         aligned_start = addr & ~3
         aligned_end = (addr + length + 3) & ~3
         word_count = (aligned_end - aligned_start) // 4
-        words = self.read_mem_block32(aligned_start, word_count)
+        words = self.read_mem_block32(
+            aligned_start, word_count, max_chunk_words=max_chunk_words
+        )
         if words is None:
             return None
         packed = struct.pack(f"<{word_count}I", *words)
@@ -476,20 +602,39 @@ class SwdClient:
                 raise SwdError("等待目标 Flash 算法完成超时")
             time.sleep(0.002)
 
+    def reset_and_halt(self) -> bool:
+        """2-wire CoreSight VC_CORERESET + SYSRESETREQ (no NRST wire required)."""
+        self.halt_core()
+        self.write_mem32(DCB_DHCSR, 0xA05F0003)
+        self.write_mem32(DCB_DEMCR, 0x00000001)
+        # Transient bus fault during the reset pulse is expected.
+        self.write_mem32(SCB_AIRCR, 0x05FA0004)
+        time.sleep(0.04)
+        self.resync_swd()
+        for _ in range(25):
+            dhcsr = self.read_mem32(DCB_DHCSR)
+            if dhcsr is not None and (dhcsr & (1 << 17)):
+                self.write_mem32(DCB_DEMCR, 0x00000000)
+                return True
+            time.sleep(0.01)
+        self.write_mem32(DCB_DEMCR, 0x00000000)
+        return self.halt_core()
+
     def sys_reset_and_run(self) -> bool:
         ok = self.write_mem32(DCB_DEMCR, 0x00000000)
         ok = self.write_mem32(DCB_DHCSR, 0xA05F0000) and ok
         ok = self.write_mem32(SCB_AIRCR, 0x05FA0004) and ok
         return ok
 
-    def inspect_target_chip(self) -> TargetChipInfo:
+    def inspect_target_chip(self, clock_hz: int = SWD_CLOCK_AUTO) -> TargetChipInfo:
         info = TargetChipInfo()
         try:
-            info.dpidr = self.init_swd_and_ap(4_000_000)
+            info.dpidr = self.init_swd_and_ap(clock_hz)
         except SwdError as exc:
             info.status_msg = str(exc)
             return info
 
+        info.swd_clock_hz = self._clock_hz
         info.detected = True
         cpuid = self.read_mem32(SCB_CPUID)
         if cpuid:

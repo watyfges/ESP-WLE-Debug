@@ -51,7 +51,7 @@ if ($Proc.ExitCode -ne 0) { throw "Packaged exe smoke test failed (exit code $($
 if (-not (Test-Path $Report)) { throw 'Packaged exe did not write its smoke report' }
 $Smoke = Get-Content -LiteralPath $Report -Raw -Encoding UTF8 | ConvertFrom-Json
 Remove-Item $Report -ErrorAction SilentlyContinue
-if (-not $Smoke.ok -or $Smoke.pages -ne 6 -or $Smoke.driver_bytes -lt 1024) {
+if (-not $Smoke.ok -or $Smoke.pages -ne 7 -or $Smoke.driver_bytes -lt 1024) {
     throw "Packaged exe smoke report is invalid: $($Smoke | ConvertTo-Json -Compress)"
 }
 

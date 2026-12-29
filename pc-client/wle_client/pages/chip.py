@@ -27,6 +27,7 @@ from ..widgets import (
 class ChipPage(ScrollPage):
     inspect_requested = Signal()
     reset_requested = Signal()
+    wiring_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -140,18 +141,28 @@ class ChipPage(ScrollPage):
         # --------------------------------------------------------------- tips
         tip = QFrame()
         tip.setProperty("infoBox", True)
-        tip_layout = QVBoxLayout(tip)
-        tip_layout.setContentsMargins(16, 13, 16, 13)
+        tip_outer = QHBoxLayout(tip)
+        tip_outer.setContentsMargins(16, 13, 16, 13)
+        tip_outer.setSpacing(12)
+        tip_layout = QVBoxLayout()
         tip_layout.setSpacing(5)
         tip_layout.addWidget(label("接线与识别提示", "value"))
         tip_layout.addWidget(
             label(
-                "SWCLK → GPIO4，SWDIO → GPIO5，NRST（可选）→ GPIO6，并与目标板共地。"
-                "若识别失败，请确认目标板已供电、芯片未开启读保护，且 Keil 未占用调试通道。",
+                "SWCLK → GPIO4，SWDIO → GPIO5，NRST（可选）→ GPIO6，并请从目标芯片 GND 就近直连一根短线到 ESP GND（与 SWCLK/SWDIO 并排走线，避免绕经电源模块引起地弹）。"
+                "装在小车/强干扰系统上时，建议在「固件烧录」页使用自动降频或 100kHz/50kHz 低速模式并保持「烧录前两线软复位停机」开启。",
                 "caption",
                 wrap=True,
             )
         )
+        tip_outer.addLayout(tip_layout, 1)
+        wiring_btn = QPushButton("查看接线图")
+        wiring_btn.setProperty("kind", "soft")
+        wiring_btn.setIcon(icon("wiring", "#1D4ED8", 16))
+        wiring_btn.setIconSize(QSize(16, 16))
+        wiring_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        wiring_btn.clicked.connect(self.wiring_requested.emit)
+        tip_outer.addWidget(wiring_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         self.body.addWidget(tip)
         self.body.addStretch(1)
         self._refresh()
@@ -237,7 +248,11 @@ class ChipPage(ScrollPage):
                 f"{info.sram_kb} KB" if info.sram_kb else "—",
                 f"SRAM 基址 0x{info.sram_base:08X}",
             )
-            self.dpidr_value.setText(f"0x{info.dpidr:08X}")
+            self.dpidr_value.setText(
+                f"0x{info.dpidr:08X}  ·  {info.swd_clock_hz // 1000} kHz"
+                if info.swd_clock_hz > 0
+                else f"0x{info.dpidr:08X}"
+            )
             self.idcode_value.setText(
                 f"0x{info.dbgmcu_idcode:08X}" if info.dbgmcu_idcode else "—"
             )

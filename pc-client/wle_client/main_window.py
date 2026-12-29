@@ -3,8 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QGuiApplication, QIcon
+from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtGui import (
+    QCloseEvent,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QGuiApplication,
+    QIcon,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -28,6 +35,7 @@ from .pages.firmware import FirmwarePage
 from .pages.keil_page import KeilPage
 from .pages.overview import OverviewPage
 from .pages.serial import SerialPage
+from .pages.wiring import WiringPage
 from .protocol import DeviceInfo
 from .resources import asset_path
 from .swd import SwdClient, SwdError, TargetChipInfo
@@ -42,6 +50,7 @@ PAGE_INFO: dict[str, tuple[str, str]] = {
     "firmware": ("固件烧录", "无线烧录 Intel HEX / BIN，并回读校验"),
     "serial": ("串口终端", "无线 UART 透传、TCP 串口与虚拟 COM 桥接"),
     "keil": ("Keil 接入", "将 ESP-WLE-Debug 注册到 Keil MDK 并查看实时遥测"),
+    "wiring": ("接线图", "ESP32-S3 与 ESP8266 硬件引脚图及接线说明"),
 }
 
 NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -51,6 +60,7 @@ NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
     ("firmware", "固件烧录", "upload"),
     ("serial", "串口终端", "terminal"),
     ("keil", "Keil 接入", "tool"),
+    ("wiring", "接线图", "wiring"),
 )
 
 _COLOR_NAV_MUTED = "#7B8AA0"
@@ -238,6 +248,7 @@ class MainWindow(QMainWindow):
         self.pages["firmware"] = FirmwarePage()
         self.pages["serial"] = SerialPage(self.network)
         self.pages["keil"] = KeilPage(self.network, auto_detect_root())
+        self.pages["wiring"] = WiringPage()
         for key, _title, _icon in NAV_ITEMS:
             self.stack.addWidget(self.pages[key])
         content_layout.addWidget(self.stack, 1)
@@ -249,6 +260,7 @@ class MainWindow(QMainWindow):
         self.firmware_page: FirmwarePage = self.pages["firmware"]  # type: ignore[assignment]
         self.serial_page: SerialPage = self.pages["serial"]  # type: ignore[assignment]
         self.keil_page: KeilPage = self.pages["keil"]  # type: ignore[assignment]
+        self.wiring_page: WiringPage = self.pages["wiring"]  # type: ignore[assignment]
         self.toast = Toast(self)
 
     def _connect_signals(self) -> None:
@@ -258,10 +270,13 @@ class MainWindow(QMainWindow):
         self.devices_page.connect_requested.connect(self._connect_device)
         self.devices_page.manual_connect_requested.connect(self._connect_manual)
         self.devices_page.disconnect_requested.connect(self.disconnect_device)
+        self.devices_page.portal_requested.connect(self._open_device_portal)
         self.chip_page.inspect_requested.connect(self._inspect_target)
         self.chip_page.reset_requested.connect(self._reset_target)
+        self.chip_page.wiring_requested.connect(lambda: self.set_page("wiring"))
         self.firmware_page.flash_requested.connect(self._start_flash)
         self.firmware_page.toast_requested.connect(self.show_toast)
+        self.firmware_page.swd_clock_changed.connect(self._sync_keil_swd_clock_cap)
         self.serial_page.toast_requested.connect(self.show_toast)
         self.serial_page.serial_config_changed.connect(self._serial_baud_changed)
         self.keil_page.toast_requested.connect(self.show_toast)
@@ -392,6 +407,17 @@ class MainWindow(QMainWindow):
         self.show_toast("局域网扫描失败", "error")
 
     # ---------------------------------------------------------------- connect
+    def _open_device_portal(self) -> None:
+        device = self.current_device
+        if device is None:
+            return
+        if "8266" in device.fw_version.upper():
+            url = f"http://{device.ip}:3240/"
+        else:
+            url = f"http://{device.ip}/"
+        QDesktopServices.openUrl(QUrl(url))
+        self.show_toast(f"已在浏览器打开管理后台：{url}", "info")
+
     def _connect_manual(self, ip: str) -> None:
         self._connect_device(
             DeviceInfo(
@@ -438,6 +464,7 @@ class MainWindow(QMainWindow):
             f"已连接到 {device.device_name} · {device.ip}", "success"
         )
         self._update_fallback_target(device)
+        self._sync_keil_swd_clock_cap()
         baud, data_bits, parity, stop_bits = self.serial_page.get_serial_config()
         if not self.network.apply_serial_config(baud, data_bits, parity, stop_bits):
             self.show_toast("已连接，但串口参数同步失败", "warning")
@@ -491,6 +518,11 @@ class MainWindow(QMainWindow):
         self.chip_info = TargetChipInfo()
 
         if connected and device is not None:
+            fw_ver = device.fw_version.upper()
+            if "8266" in fw_ver:
+                self.wiring_page.select_board("esp01")
+            elif "S3" in fw_ver:
+                self.wiring_page.select_board("s3")
             self.devices_page.set_connected(device, self.network.live_rssi)
             self.chip_page.set_chip_info(self.chip_info)
             self.chip_page.set_connected(True)
@@ -551,6 +583,16 @@ class MainWindow(QMainWindow):
                 device.device_name,
             )
 
+    def _sync_keil_swd_clock_cap(self, _hz: int = 0) -> None:
+        selected = self.firmware_page.current_swd_clock_hz()
+        if selected > 0:
+            cap_hz = selected
+        elif self.chip_info.detected and self.chip_info.swd_clock_hz > 0:
+            cap_hz = self.chip_info.swd_clock_hz
+        else:
+            cap_hz = 1_000_000
+        self.network.set_swd_clock_cap_hz(cap_hz)
+
     def _serial_baud_changed(self, baud: int) -> None:
         self.overview_page.set_serial_baud(baud)
 
@@ -563,22 +605,23 @@ class MainWindow(QMainWindow):
             self.show_toast("请先连接 ESP-WLE 设备", "warning")
             return
         target = device
+        clock_hz = self.firmware_page.current_swd_clock_hz()
         self._inspecting = True
         self.chip_page.set_inspecting(True)
         self._refresh_control_states()
         self._run_task(
-            lambda: self._inspect_worker(target),
+            lambda: self._inspect_worker(target, clock_hz),
             self._on_inspect_success,
             self._on_inspect_error,
         )
 
     @staticmethod
-    def _inspect_worker(device: DeviceInfo) -> TargetChipInfo:
+    def _inspect_worker(device: DeviceInfo, clock_hz: int = 0) -> TargetChipInfo:
         swd = SwdClient()
         info = TargetChipInfo()
         try:
             swd.connect_tcp(device.ip, device.dap_port)
-            info = swd.inspect_target_chip()
+            info = swd.inspect_target_chip(clock_hz=clock_hz)
             try:
                 swd.disconnect_swd()
             except Exception:
@@ -605,6 +648,7 @@ class MainWindow(QMainWindow):
         self.chip_page.set_inspecting(False)
         self.chip_page.set_chip_info(info)
         self.overview_page.update_chip(info)
+        self._sync_keil_swd_clock_cap()
         self._refresh_control_states()
         if info.detected:
             core_short = info.core_name.split(" (")[0]
@@ -630,6 +674,7 @@ class MainWindow(QMainWindow):
         self.chip_page.set_inspecting(False)
         self.chip_page.set_chip_info(info)
         self.overview_page.update_chip(info)
+        self._sync_keil_swd_clock_cap()
         self._refresh_control_states()
         self.show_toast("芯片识别失败，请查看芯片页提示", "error")
 
@@ -684,6 +729,8 @@ class MainWindow(QMainWindow):
         base = int(payload["bin_base"])
         verify = bool(payload["verify"])
         reset = bool(payload["reset"])
+        clock_hz = int(payload.get("clock_hz", 0))
+        reset_before_flash = bool(payload.get("reset_before_flash", True))
 
         def work() -> bool:
             return execute_wireless_flash_job(
@@ -695,6 +742,8 @@ class MainWindow(QMainWindow):
                 verify,
                 reset,
                 job,
+                clock_hz=clock_hz,
+                reset_before_flash=reset_before_flash,
             )
 
         self._run_task(work, self._on_flash_done, self._on_flash_error)

@@ -140,8 +140,11 @@ def test_shared_state_layout_and_telemetry():
         state.keil_session_bytes = 1536
         state.keil_last_update_ms = tick_count64()
         state.keil_status_text = b"Keil programming"
+        session._shm_session_owned = True
+        session.set_swd_clock_cap_hz(100_000)
         telemetry = session.read_keil_telemetry()
         assert telemetry is not None
+        assert telemetry.swd_clock_cap_khz == 100
         assert telemetry.keil_pid == 4321
         assert telemetry.session_active is True
         assert telemetry.stage == 2
@@ -149,6 +152,8 @@ def test_shared_state_layout_and_telemetry():
         assert telemetry.tx_bytes == 2048
         assert telemetry.status_text == "Keil programming"
         # Leave a clean idle state for later GUI polling in this process.
+        session._shm_session_owned = False
+        state.swd_clock_cap_khz = 0
         state.keil_session_active = 0
         state.keil_last_update_ms = 0
     finally:
@@ -496,7 +501,7 @@ def test_gui_six_pages_render_offscreen():
     for _ in range(5):
         app.processEvents()
     try:
-        assert window.stack.count() == 6
+        assert window.stack.count() == len(PAGE_INFO)
         for key in PAGE_INFO:
             window.set_page(key)
             app.processEvents()
@@ -504,6 +509,22 @@ def test_gui_six_pages_render_offscreen():
             pixmap = window.grab()
             assert not pixmap.isNull()
             assert pixmap.width() == window.width()
+        # Verify all 3 board wiring diagrams render cleanly.
+        window.set_page("wiring")
+        for board_key in ("s3", "esp01", "esp12e"):
+            window.wiring_page.select_board(board_key)
+            app.processEvents()
+            assert window.wiring_page.diagram.board == board_key
+            w_pix = window.wiring_page.diagram.grab()
+            assert not w_pix.isNull()
+        # Verify SWD clock change signal emits selected Hz.
+        emitted_clocks: list[int] = []
+        window.firmware_page.swd_clock_changed.connect(emitted_clocks.append)
+        window.firmware_page.swd_clock_combo.setCurrentIndex(4)  # 100 kHz
+        app.processEvents()
+        assert emitted_clocks and emitted_clocks[-1] == 100_000
+        window.firmware_page.swd_clock_combo.setCurrentIndex(0)
+        app.processEvents()
         # Selecting a page updates the shared header and nav selection.
         window.set_page("serial")
         assert window.page_title.text() == "串口终端"
@@ -555,6 +576,7 @@ def test_gui_live_workflow_with_mock(mock_esp32, tmp_path: Path):
         )
         assert window.chip_info.flash_kb == 64
         assert window.connection_pill.property("connected") is True
+        assert window.devices_page.portal_button.isEnabled() is True
         assert window.chip_page.copy_button.isEnabled()
 
         # Built-in engine is required by the virtual STM32 stub.
@@ -584,9 +606,122 @@ def test_gui_live_workflow_with_mock(mock_esp32, tmp_path: Path):
         app.processEvents()
         assert not window.network.connected
         assert window.current_device is None
+        assert window.devices_page.portal_button.isEnabled() is False
         assert window.connection_pill.property("connected") is False
     finally:
         if window._flashing:
             pump_until(lambda: not window._flashing, 5.0)
         window.close()
         app.processEvents()
+
+
+def test_swd_auto_clock_reset_halt_and_retry(mock_esp32):
+    """Verify auto clock ladder, 2-wire VC_CORERESET+SYSRESETREQ, and retry with resync."""
+    from wle_client.swd import (
+        DCB_DEMCR,
+        SCB_AIRCR,
+        SWD_CLOCK_AUTO,
+        SwdClient,
+    )
+
+    swd = SwdClient()
+    swd.connect_tcp("127.0.0.1", 3240)
+    try:
+        # 1. Auto clock ladder negotiates a valid frequency and populates TargetChipInfo.
+        info = swd.inspect_target_chip(clock_hz=SWD_CLOCK_AUTO)
+        assert info.detected is True
+        assert info.swd_clock_hz == 1_000_000
+        assert swd.negotiated_clock_hz == 1_000_000
+
+        # 2. reset_and_halt writes VC_CORERESET (DEMCR=1), SYSRESETREQ (AIRCR=0x05FA0004),
+        #    resyncs SWD, and clears DEMCR back to 0.
+        recorded_writes: list[tuple[int, int]] = []
+        orig_write_mem32 = swd.write_mem32
+
+        def spy_write_mem32(addr: int, value: int) -> bool:
+            recorded_writes.append((addr, value))
+            return orig_write_mem32(addr, value)
+
+        swd.write_mem32 = spy_write_mem32  # type: ignore[method-assign]
+        assert swd.reset_and_halt() is True
+        swd.write_mem32 = orig_write_mem32  # type: ignore[method-assign]
+
+        assert (DCB_DEMCR, 0x00000001) in recorded_writes
+        assert (SCB_AIRCR, 0x05FA0004) in recorded_writes
+        assert recorded_writes[-1] == (DCB_DEMCR, 0x00000000)
+
+        # 3. Transient dap_exchange failures in read_mem32 & write_mem_block32 trigger
+        #    resync_swd() and recover transparently.
+        resync_calls = 0
+        orig_resync = swd.resync_swd
+
+        def spy_resync() -> bool:
+            nonlocal resync_calls
+            resync_calls += 1
+            return orig_resync()
+
+        swd.resync_swd = spy_resync  # type: ignore[method-assign]
+
+        orig_exchange = swd.dap_exchange
+        fail_countdown = {"n": 2}
+
+        def flaky_read_exchange(req: bytes) -> bytes | None:
+            if req and req[0] == 0x05 and fail_countdown["n"] > 0:
+                fail_countdown["n"] -= 1
+                return None
+            return orig_exchange(req)
+
+        swd.dap_exchange = flaky_read_exchange  # type: ignore[method-assign]
+        cpuid = swd.read_mem32(0xE000ED00)
+        assert cpuid == 0x411FC231
+        assert resync_calls >= 1
+
+        resync_calls = 0
+        fail_block = {"n": 2}
+
+        def flaky_block_exchange(req: bytes) -> bytes | None:
+            if req and req[0] == 0x06 and fail_block["n"] > 0:
+                fail_block["n"] -= 1
+                return None
+            return orig_exchange(req)
+
+        swd.dap_exchange = flaky_block_exchange  # type: ignore[method-assign]
+        assert swd.write_mem_block32(0x20000100, [0x12345678, 0x9ABCDEF0]) is True
+        assert resync_calls >= 1
+
+        # 4. read_mem_block32 shrinks chunk size, steps down SWD clock on repeated
+        #    parity/protocol errors (ACK=0x08), and records exact last_error on failure.
+        swd._clock_hz = 1_000_000
+        seen_read_chunks: list[int] = []
+        parity_fail_left = {"n": 2}
+
+        def flaky_parity_read(req: bytes) -> bytes | None:
+            if req and req[0] == 0x06 and (req[4] & 0x02):
+                cnt = int.from_bytes(req[2:4], "little")
+                seen_read_chunks.append(cnt)
+                if parity_fail_left["n"] > 0:
+                    parity_fail_left["n"] -= 1
+                    return bytes((0x06, 12, 0x00, 0x08))  # partial + parity error
+            return orig_exchange(req)
+
+        swd.dap_exchange = flaky_parity_read  # type: ignore[method-assign]
+        recovered = swd.read_mem_block32(0x20000100, 128, max_chunk_words=128)
+        assert recovered is not None and len(recovered) == 128
+        assert recovered[0] == 0x12345678 and recovered[1] == 0x9ABCDEF0
+        assert seen_read_chunks[0] == 128
+        assert any(c <= 32 for c in seen_read_chunks)
+        assert swd.negotiated_clock_hz == 400_000
+        assert swd.last_error == ""
+
+        def always_parity_err(req: bytes) -> bytes | None:
+            if req and req[0] == 0x06 and (req[4] & 0x02):
+                return bytes((0x06, 3, 0x00, 0x08))
+            return orig_exchange(req)
+
+        swd.dap_exchange = always_parity_err  # type: ignore[method-assign]
+        assert swd.read_mem_block32(0x20000100, 64, max_chunk_words=64) is None
+        assert "奇偶校验" in swd.last_error
+        assert "3/" in swd.last_error
+    finally:
+        swd.disconnect_swd()
+        swd.close_tcp()

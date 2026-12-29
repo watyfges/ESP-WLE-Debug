@@ -84,14 +84,13 @@ static SOCKET               g_sharedTcpSock = INVALID_SOCKET;
 static uint32_t             g_persistentMatchMask = 0xFFFFFFFFu;
 
 #ifdef WLE_TRACE_DAP
+#include <stdarg.h>
 // Diagnostic-only build switch: never compiled into the shipped bridge.
 // Writes hex DAP request/response frames next to the deployed DLL so the
 // real Keil flash flow can be compared against the firmware dispatcher.
 static FILE* g_traceFp = NULL;
 
-static void traceDapFrame(const uint8_t* req, size_t reqLen,
-                          const uint8_t* resp, size_t respLen,
-                          BOOL ok, BOOL hadPendingRead, int queuedCount) {
+static void traceEnsureOpen(void) {
     if (!g_traceFp) {
         char path[MAX_PATH] = {0};
         if (g_hSelfModule) GetModuleFileNameA(g_hSelfModule, path, MAX_PATH);
@@ -100,9 +99,28 @@ static void traceDapFrame(const uint8_t* req, size_t reqLen,
             strcpy(slash + 1, "keil_dap_trace.log");
             g_traceFp = fopen(path, "ab");
         }
-        if (!g_traceFp) return;
     }
-    fprintf(g_traceFp, "TX %lu | RX %lu | ok=%d pending=%d q=%d | ",
+}
+
+static void traceEvent(const char* fmt, ...) {
+    traceEnsureOpen();
+    if (!g_traceFp) return;
+    fprintf(g_traceFp, "[%llu] ", (unsigned long long)GetTickCount64());
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_traceFp, fmt, ap);
+    va_end(ap);
+    fprintf(g_traceFp, "\n");
+    fflush(g_traceFp);
+}
+
+static void traceDapFrame(const uint8_t* req, size_t reqLen,
+                          const uint8_t* resp, size_t respLen,
+                          BOOL ok, BOOL hadPendingRead, int queuedCount) {
+    traceEnsureOpen();
+    if (!g_traceFp) return;
+    fprintf(g_traceFp, "[%llu] TX %lu | RX %lu | ok=%d pending=%d q=%d | ",
+            (unsigned long long)GetTickCount64(),
             (unsigned long)reqLen, (unsigned long)respLen,
             ok ? 1 : 0, hadPendingRead ? 1 : 0, queuedCount);
     size_t reqShow = reqLen > 260 ? 260 : reqLen;
@@ -313,7 +331,7 @@ static SOCKET connectWirelessDapSocket(void) {
 
     nonBlock = 0;
     ioctlsocket(s, FIONBIO, &nonBlock);
-    DWORD rwTimeoutMs = 4000;
+    DWORD rwTimeoutMs = 8000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rwTimeoutMs, sizeof(rwTimeoutMs));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&rwTimeoutMs, sizeof(rwTimeoutMs));
     return s;
@@ -493,6 +511,65 @@ static SOCKET ensureSharedDapSocketLocked(void) {
     return g_sharedTcpSock;
 }
 
+static uint32_t getWirelessSwdClockCapHz(void) {
+    openOrCreateSharedMemory();
+    uint32_t cap = 1000000U;
+    if (g_pShm && g_pShm->magic == WLE_MAGIC_SHM && g_pShm->swd_clock_cap_khz > 0) {
+        cap = (uint32_t)g_pShm->swd_clock_cap_khz * 1000U;
+    }
+    if (cap < 10000U) cap = 10000U;
+    if (cap > 4000000U) cap = 4000000U;
+    return cap;
+}
+
+// Clamp aggressive Keil CMSIS-DAP defaults before sending over wireless TCP so
+// both new and already-flashed ESP firmware stay stable on noisy/2-wire targets.
+static BOOL sanitizeDapCommandForWireless(const uint8_t* request, uint16_t requestLen,
+                                          uint8_t* outBuf, uint16_t* outLen) {
+    if (requestLen == 0 || requestLen > WLE_REPORT_BYTE_LEN - 1) return FALSE;
+    uint8_t cmd = request[0];
+    if (cmd == 0x11 && requestLen >= 5) { // ID_DAP_SWJ_Clock
+        uint32_t reqHz = (uint32_t)request[1] | ((uint32_t)request[2] << 8) |
+                         ((uint32_t)request[3] << 16) | ((uint32_t)request[4] << 24);
+        uint32_t capHz = getWirelessSwdClockCapHz();
+        uint32_t effHz = (reqHz == 0 || reqHz > capHz) ? capHz : reqHz;
+        if (effHz < 10000U) effHz = 10000U;
+        memcpy(outBuf, request, requestLen);
+        outBuf[1] = (uint8_t)(effHz & 0xFF);
+        outBuf[2] = (uint8_t)((effHz >> 8) & 0xFF);
+        outBuf[3] = (uint8_t)((effHz >> 16) & 0xFF);
+        outBuf[4] = (uint8_t)((effHz >> 24) & 0xFF);
+        *outLen = requestLen;
+        return TRUE;
+    }
+    if (cmd == 0x04 && requestLen >= 6) { // ID_DAP_TransferConfigure
+        memcpy(outBuf, request, requestLen);
+        if (outBuf[1] < 4) outBuf[1] = 4; // Minimum 4 idle cycles
+        uint16_t waitRetry = (uint16_t)outBuf[2] | ((uint16_t)outBuf[3] << 8);
+        if (waitRetry < 200) {
+            outBuf[2] = 0xC8;
+            outBuf[3] = 0x00;
+        }
+        *outLen = requestLen;
+        return TRUE;
+    }
+    if (cmd == 0x10 && requestLen >= 7) { // ID_DAP_SWJ_Pins
+        memcpy(outBuf, request, requestLen);
+        uint32_t pinWaitUs = (uint32_t)outBuf[3] | ((uint32_t)outBuf[4] << 8) |
+                             ((uint32_t)outBuf[5] << 16) | ((uint32_t)outBuf[6] << 24);
+        if (pinWaitUs > 200000U) {
+            pinWaitUs = 200000U; // 200 ms cap protects older ESP8266 FW from SW WDT
+            outBuf[3] = (uint8_t)(pinWaitUs & 0xFF);
+            outBuf[4] = (uint8_t)((pinWaitUs >> 8) & 0xFF);
+            outBuf[5] = (uint8_t)((pinWaitUs >> 16) & 0xFF);
+            outBuf[6] = (uint8_t)((pinWaitUs >> 24) & 0xFF);
+        }
+        *outLen = requestLen;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 // Prepare a DAP_Transfer packet for the ESP-WLE firmware's per-packet match
 // mask scope. Returns TRUE when a synthetic MATCH_MASK write was prepended.
 static BOOL prepareDapTransferWithMatchMask(const uint8_t* request, uint16_t requestLen,
@@ -629,6 +706,9 @@ static BOOL WINAPI Hook_WriteFile(
     const uint8_t* dapPay = rawBuf + 1;
     uint16_t       dapLen = (uint16_t)(nNumberOfBytesToWrite - 1);
     if (dapLen > 1024) dapLen = 1024;
+#ifdef WLE_TRACE_DAP
+    traceEvent("WRITE_START len=%lu cmd=0x%02X", (unsigned long)nNumberOfBytesToWrite, dapPay[0]);
+#endif
 
     uint8_t respHdr[4] = {0};
     uint8_t respReport[WLE_REPORT_BYTE_LEN];
@@ -641,7 +721,9 @@ static BOOL WINAPI Hook_WriteFile(
     BOOL injectedMatchMask = FALSE;
 
     EnterCriticalSection(&g_sharedTcpLock);
-    if (prepareDapTransferWithMatchMask(dapPay, dapLen, composed, &dapSendLen)) {
+    if (sanitizeDapCommandForWireless(dapPay, dapLen, composed, &dapSendLen)) {
+        dapSend = composed;
+    } else if (prepareDapTransferWithMatchMask(dapPay, dapLen, composed, &dapSendLen)) {
         dapSend = composed;
         injectedMatchMask = TRUE;
     }
@@ -696,7 +778,11 @@ static BOOL WINAPI Hook_WriteFile(
     }
 
     EnterCriticalSection(&ctx->ioLock);
-    updateKeilTelemetry(dapPay, dapLen, respReport + 1, respLen);
+    if (injectedMatchMask) {
+        updateKeilTelemetry(dapPay, dapLen, respReport + 1, respLen);
+    } else {
+        updateKeilTelemetry(dapSend, dapSendLen, respReport + 1, respLen);
+    }
 
     // Deliver response either directly to a waiting overlapped ReadFile, or into respQueue!
     if (ctx->hasPendingRead) {
@@ -749,6 +835,9 @@ static BOOL WINAPI Hook_ReadFile(
         memcpy(lpBuffer, ctx->respQueue[ctx->qHead], copyLen);
         ctx->qHead = (ctx->qHead + 1) % MAX_RESP_QUEUE;
         ctx->qCount--;
+#ifdef WLE_TRACE_DAP
+        traceEvent("READ_FROM_Q q_left=%d len=%lu", ctx->qCount, (unsigned long)copyLen);
+#endif
         LeaveCriticalSection(&ctx->ioLock);
 
         if (lpNumberOfBytesRead) *lpNumberOfBytesRead = copyLen;
@@ -762,6 +851,10 @@ static BOOL WINAPI Hook_ReadFile(
 
     // Queue empty: if Overlapped I/O, park as ERROR_IO_PENDING until WriteFile receives ESP32 response!
     if (lpOverlapped) {
+#ifdef WLE_TRACE_DAP
+        if (ctx->hasPendingRead) traceEvent("READ_PENDING_CLOBBER prev_ov=%p new_ov=%p", ctx->pendingOv, lpOverlapped);
+        else traceEvent("READ_PENDING_PARK ov=%p", lpOverlapped);
+#endif
         lpOverlapped->Internal     = 0x00000103L; // STATUS_PENDING
         lpOverlapped->InternalHigh = 0;
         if (lpOverlapped->hEvent) ResetEvent(lpOverlapped->hEvent);
@@ -816,6 +909,9 @@ static BOOL WINAPI Hook_CancelIo(HANDLE hFile) {
         return CancelIo(hFile);
     }
     EnterCriticalSection(&ctx->ioLock);
+#ifdef WLE_TRACE_DAP
+    traceEvent("CANCEL_IO hadPending=%d", ctx->hasPendingRead ? 1 : 0);
+#endif
     if (ctx->hasPendingRead) {
         LPOVERLAPPED rOv = ctx->pendingOv;
         ctx->hasPendingRead = FALSE;
@@ -848,6 +944,9 @@ static BOOL WINAPI Hook_CloseHandle(HANDLE hObject) {
     }
 
     EnterCriticalSection(&ctx->ioLock);
+#ifdef WLE_TRACE_DAP
+    traceEvent("CLOSE_HANDLE hadPending=%d q=%d", ctx->hasPendingRead ? 1 : 0, ctx->qCount);
+#endif
     ctx->closing = TRUE;
     if (ctx->hasPendingRead && ctx->pendingOv) {
         ctx->pendingOv->Internal = 0xC0000120L;

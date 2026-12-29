@@ -125,7 +125,7 @@ class KeilPage(ScrollPage):
         steps = (
             ("01", "定位 Keil", "自动识别或手动选择 Keil_v5 根目录。"),
             ("02", "添加调试器", "点击「添加调试器」，部署无线驱动并注册。"),
-            ("03", "选择调试器", "Options for Target → Debug 中选择 ESP-WLE-Debug。"),
+            ("03", "选择调试器", "Options for Target → Debug 中选择 ESP-WLE-Debug。Settings 里确认 Port = SW，两线/ESP-01 无 NRST 时务必将 Reset 设为 SYSRESETREQ；SWD 时钟会自动跟随客户端上限（可在「固件烧录 → SWD 时钟」调节）。"),
             ("04", "开始调试", "按 F8 无线下载，或用 Debug 在线单步调试。"),
         )
         for number, title, description in steps:
@@ -383,9 +383,13 @@ class KeilPage(ScrollPage):
             f"Keil PID {telemetry.keil_pid}  ·  最近更新 {telemetry.last_update_ms} ms  ·  "
             f"块写入次数 {telemetry.block_write_cnt}"
         )
-        self.clock_tile.set_value(
-            f"{telemetry.swj_clock_hz / 1_000_000:.2f} MHz", "Keil 配置调试时钟"
-        )
+        if telemetry.swj_clock_hz >= 1_000_000:
+            clock_text = f"{telemetry.swj_clock_hz / 1_000_000:.2f} MHz"
+        elif telemetry.swj_clock_hz > 0:
+            clock_text = f"{telemetry.swj_clock_hz // 1000} kHz"
+        else:
+            clock_text = "--"
+        self.clock_tile.set_value(clock_text, "Keil 配置调试时钟")
         self.dpidr_tile.set_value(
             f"0x{telemetry.target_dpidr:08X}", "Keil 读到的 SWD DP ID"
         )

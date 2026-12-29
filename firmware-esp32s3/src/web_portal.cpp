@@ -5,8 +5,11 @@
 #include "swd_dap_engine.h"
 #include <WebServer.h>
 #include <WiFi.h>
+#include <Update.h>
 
 static WebServer s_server(80);
+static bool s_otaOk = false;
+static String s_otaErr;
 
 static const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -136,6 +139,21 @@ button{padding:9px 16px;border-radius:8px;border:none;font-size:0.9rem;font-weig
       <button class="btn-d" onclick="factoryReset()">恢复出厂设置</button>
     </div>
   </div>
+
+  <div class="card">
+    <h2>在线固件升级 (OTA)</h2>
+    <div class="row">
+      <label>选择 <b>firmware-esp32s3.ino.bin</b>（请勿上传 merged.bin；可用空间：<span id="otaFree">-</span>）</label>
+      <input type="file" id="otaFile" accept=".bin">
+    </div>
+    <div style="height:8px;background:#0f172a;border-radius:99px;overflow:hidden;border:1px solid var(--border);margin-top:6px">
+      <div id="otaBar" style="height:100%;width:0%;background:var(--primary);transition:width .1s"></div>
+    </div>
+    <div id="otaMsg" class="pin-tip" style="margin-top:8px">升级期间请勿断电，完成后设备会自动重启。</div>
+    <div class="btns">
+      <button class="btn-p" id="btnOta" onclick="uploadOta()">上传并升级固件</button>
+    </div>
+  </div>
 </div>
 <div class="toast" id="toast">已保存</div>
 <script>
@@ -151,6 +169,7 @@ async function loadStatus(fillInputs){
     document.getElementById('stClient').style.color=d.client_busy?'#38bdf8':'#10b981';
     document.getElementById('stUart').textContent=d.uart_baud+' bps';
     document.getElementById('stTraffic').textContent='DAP:'+d.dap_cmds+' | RX:'+d.uart_rx+'B TX:'+d.uart_tx+'B';
+    if(d.free_ota!==undefined){document.getElementById('otaFree').textContent=Math.floor(d.free_ota/1024)+' KB';}
     const b=document.getElementById('modeBadge');
     b.textContent=d.ap_mode?'AP 配网模式 (无密码 DHCP)':'已连接路由器 (TCP服务器就绪)';
     b.className='badge '+(d.ap_mode?'b-ap':'b-ok');
@@ -219,6 +238,27 @@ async function saveDevice(){
 async function kickClient(){await fetch('/api/kick',{method:'POST'});msg('已释放客户端独占会话');loadStatus();}
 async function rebootDev(){if(confirm('确定重启 ESP32-S3 调试器吗？')){await fetch('/api/reboot',{method:'POST'});msg('设备正在重启...');}}
 async function factoryReset(){if(confirm('确定清空所有 WiFi 与自定义设置恢复出厂吗？')){await fetch('/api/reset',{method:'POST'});msg('已恢复出厂并重启...');}}
+function uploadOta(){
+  const f=document.getElementById('otaFile').files[0];
+  if(!f){msg('请先选择 firmware-esp32s3.ino.bin',true);return;}
+  if(!f.name.toLowerCase().endsWith('.bin')){msg('仅支持 .bin 固件文件',true);return;}
+  if(f.name.toLowerCase().includes('merged')){msg('请勿上传 merged.bin，请选择 firmware-esp32s3.ino.bin',true);return;}
+  const btn=document.getElementById('btnOta'),bar=document.getElementById('otaBar'),tip=document.getElementById('otaMsg');
+  btn.disabled=true;bar.style.width='0%';tip.textContent='正在上传 0%...';
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/ota',true);
+  xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);bar.style.width=p+'%';tip.textContent='正在上传 '+p+'% ('+Math.round(e.loaded/1024)+'/'+Math.round(e.total/1024)+' KB)...';}};
+  xhr.onload=()=>{
+    btn.disabled=false;
+    try{
+      const r=JSON.parse(xhr.responseText);
+      if(xhr.status===200&&r.ok){bar.style.width='100%';bar.style.background='#10b981';tip.textContent=r.msg||'升级成功，设备重启中...';msg('固件升级成功，即将重启');setTimeout(()=>location.reload(),6000);}
+      else{bar.style.background='#ef4444';tip.textContent='升级失败: '+(r.error||xhr.status);msg('升级失败',true);}
+    }catch(e){tip.textContent='响应异常: HTTP '+xhr.status;msg('升级失败',true);}
+  };
+  xhr.onerror=()=>{btn.disabled=false;bar.style.background='#ef4444';tip.textContent='网络中断，上传失败';msg('上传失败',true);};
+  const fd=new FormData();fd.append('firmware',f,f.name);xhr.send(fd);
+}
 loadStatus(true);setInterval(()=>loadStatus(false),3000);
 </script>
 </body>
@@ -267,7 +307,8 @@ static void handleApiStatus() {
     json += "\"owner_host\":\"" + jsonEscape(sessionGetOwnerName()) + "\",";
     json += "\"dap_cmds\":" + String((unsigned long)dapGetTotalCmdCount()) + ",";
     json += "\"uart_rx\":" + String((unsigned long)sessionGetUartRxTotal()) + ",";
-    json += "\"uart_tx\":" + String((unsigned long)sessionGetUartTxTotal());
+    json += "\"uart_tx\":" + String((unsigned long)sessionGetUartTxTotal()) + ",";
+    json += "\"free_ota\":" + String((unsigned long)ESP.getFreeSketchSpace());
     json += "}";
     s_server.send(200, "application/json; charset=utf-8", json);
 }
@@ -329,12 +370,64 @@ static void handleApiSaveDevice() {
     s_server.send(200, "application/json", "{\"ok\":true}");
 }
 
+static void handleApiOtaUpload() {
+    HTTPUpload& upload = s_server.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+        s_otaOk = false;
+        s_otaErr = "";
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+            s_otaErr = Update.errorString();
+        }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (!s_otaErr.isEmpty()) return;
+        if (upload.totalSize == 0 && upload.currentSize > 0 && upload.buf[0] != 0xE9) {
+            s_otaErr = "无效固件文件（请选择 firmware-esp32s3.ino.bin）";
+            Update.abort();
+            return;
+        }
+        if (upload.totalSize + upload.currentSize > ESP.getFreeSketchSpace()) {
+            s_otaErr = "固件超出 OTA 分区大小（请勿上传 merged.bin）";
+            Update.abort();
+            return;
+        }
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+            s_otaErr = Update.errorString();
+            Update.abort();
+        }
+    } else if (upload.status == UPLOAD_FILE_END) {
+        if (s_otaErr.isEmpty()) {
+            if (Update.end(true)) {
+                s_otaOk = true;
+            } else {
+                s_otaErr = Update.errorString();
+            }
+        }
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        Update.abort();
+        s_otaErr = "上传已中断";
+    }
+}
+
+static void handleApiOtaDone() {
+    if (s_otaOk) {
+        s_server.send(200, "application/json; charset=utf-8",
+                      "{\"ok\":true,\"msg\":\"固件更新成功，设备即将重启...\"}");
+        delay(250);
+        ESP.restart();
+    } else {
+        String err = s_otaErr.isEmpty() ? String("未知错误") : s_otaErr;
+        s_server.send(400, "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"" + jsonEscape(err.c_str()) + "\"}");
+    }
+}
+
 void webPortalInit() {
     s_server.on("/", HTTP_GET, handleRoot);
     s_server.on("/api/status", HTTP_GET, handleApiStatus);
     s_server.on("/api/scan", HTTP_GET, handleApiScan);
     s_server.on("/api/save_wifi", HTTP_POST, handleApiSaveWifi);
     s_server.on("/api/save_device", HTTP_POST, handleApiSaveDevice);
+    s_server.on("/api/ota", HTTP_POST, handleApiOtaDone, handleApiOtaUpload);
     s_server.on("/api/kick", HTTP_POST, []() {
         sessionForceRelease();
         s_server.send(200, "application/json", "{\"ok\":true}");

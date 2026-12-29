@@ -128,7 +128,7 @@ typedef struct {
     uint32_t target_ipv4_host_order; // e.g. 0xC0A80164 for 192.168.1.100
     char     target_ip_str[24];      // "192.168.1.100"
     uint16_t dap_port;               // 3240
-    uint16_t reserved0;
+    uint16_t swd_clock_cap_khz;      // Max SWD clock cap for Keil in kHz (0 = default 1000 kHz)
     uint32_t session_token;          // Shared token for same-host authentication
     char     device_name[32];        // "ESP-WLE-XXXX"
 

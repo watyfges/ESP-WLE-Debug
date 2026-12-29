@@ -31,6 +31,7 @@ class VirtualStm32Target:
         self.dhcsr = (1 << 17) | (1 << 16)  # S_HALT | S_REGRDY
         self.dcrsr = 0
         self.dcrdr = 0
+        self.demcr = 0
         self.core_regs = [0] * 32
         self.flash_cr = 0x80
         self.flash_sr = 0x00
@@ -62,6 +63,10 @@ class VirtualStm32Target:
             return self.dhcsr | (1 << 16)
         if addr == 0xE000EDF8:
             return self.dcrdr
+        if addr == 0xE000EDFC:
+            return self.demcr
+        if addr == 0x40021000:
+            return 0x00000003  # RCC_CR: HSION | HSIRDY
         if addr == 0x4002200C:
             return self.flash_sr
         if addr == 0x40022010:
@@ -95,6 +100,14 @@ class VirtualStm32Target:
             return
         if addr == 0xE000EDF8:  # DCRDR
             self.dcrdr = val
+            return
+        if addr == 0xE000EDFC:  # DEMCR
+            self.demcr = val
+            return
+        if addr == 0xE000ED0C:  # SCB_AIRCR (SYSRESETREQ)
+            if (val >> 16) == 0x05FA and (val & 0x04):
+                if self.demcr & 0x01:  # VC_CORERESET
+                    self.dhcsr |= (1 << 17)  # Stay halted after reset
             return
         if addr == 0x40022004:  # FLASH_KEYR
             if val == 0x45670123:

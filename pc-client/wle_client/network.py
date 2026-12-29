@@ -196,6 +196,7 @@ class NetworkSession:
 
         self._shm: SharedStateMemory | None = None
         self._shm_session_owned = False
+        self._swd_clock_cap_hz = 1_000_000
         self.shm_error = ""
         if use_shared_memory:
             try:
@@ -741,11 +742,21 @@ class NetworkSession:
                 self._com_error = str(exc)
 
     # ------------------------------------------------------------- shared memory
+    def set_swd_clock_cap_hz(self, hz: int) -> None:
+        self._swd_clock_cap_hz = max(0, int(hz))
+        with self._shm_lock:
+            if self._shm is not None and self._shm_session_owned:
+                self._shm.set_swd_clock_cap_hz(self._swd_clock_cap_hz)
+
     def _publish_shm(self, device: DeviceInfo, token: int) -> None:
         with self._shm_lock:
             if self._shm is not None:
                 self._shm.publish_session(
-                    device.ip, device.dap_port, device.device_name, token
+                    device.ip,
+                    device.dap_port,
+                    device.device_name,
+                    token,
+                    swd_clock_cap_hz=self._swd_clock_cap_hz,
                 )
                 self._shm_session_owned = True
 

@@ -10,6 +10,7 @@ enum WleNetState : uint8_t {
 void wifiAndLedInit();
 void wifiAndLedLoop();
 void wifiTriggerReconnect();
+void wifiEnterApProvisioning();
 void ledNotifyActivity();
 
 WleNetState wifiGetState();

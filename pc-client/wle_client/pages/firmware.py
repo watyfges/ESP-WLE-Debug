@@ -35,6 +35,7 @@ from ..widgets import (
 class FirmwarePage(ScrollPage):
     flash_requested = Signal(object)
     toast_requested = Signal(str, str)
+    swd_clock_changed = Signal(int)
 
     def __init__(self) -> None:
         super().__init__()
@@ -88,7 +89,7 @@ class FirmwarePage(ScrollPage):
         algo_row.addWidget(self.flm_button)
         config_layout.addLayout(algo_row)
         self.algo_hint = label(
-            "内置引擎直接驱动 STM32F1 / GD32F1 Flash 控制器，无需额外算法文件。",
+            "内置引擎为 STM32F1 / GD32F1 免依赖兜底方案；若本机已安装 Keil，客户端会自动匹配官方 .FLM 算法（推荐，如 STM32F10x_128.FLM）。",
             "tiny",
             wrap=True,
         )
@@ -113,6 +114,32 @@ class FirmwarePage(ScrollPage):
         option_row.addWidget(self.reset_check)
         option_row.addStretch(1)
         config_layout.addLayout(option_row)
+
+        swd_row = QHBoxLayout()
+        swd_row.setSpacing(10)
+        swd_label = label("SWD 时钟", "caption")
+        swd_label.setFixedWidth(92)
+        swd_row.addWidget(swd_label)
+        self.swd_clock_combo = QComboBox()
+        self.swd_clock_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        for text, hz in (
+            ("自动降频抗干扰 (1MHz → 50kHz 推荐)", 0),
+            ("4 MHz (裸板高速)", 4_000_000),
+            ("1 MHz (标准)", 1_000_000),
+            ("400 kHz (长线/抗干扰)", 400_000),
+            ("100 kHz (强干扰/小车系统)", 100_000),
+            ("50 kHz (极限稳定)", 50_000),
+        ):
+            self.swd_clock_combo.addItem(text, hz)
+        self.swd_clock_combo.setCurrentIndex(0)
+        self.swd_clock_combo.currentIndexChanged.connect(
+            lambda _idx: self.swd_clock_changed.emit(self.current_swd_clock_hz())
+        )
+        swd_row.addWidget(self.swd_clock_combo, 1)
+        self.reset_halt_check = QCheckBox("烧录前两线软复位停机（防外设/DMA干扰）")
+        self.reset_halt_check.setChecked(True)
+        swd_row.addWidget(self.reset_halt_check)
+        config_layout.addLayout(swd_row)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
@@ -163,6 +190,8 @@ class FirmwarePage(ScrollPage):
             self.base_edit,
             self.verify_check,
             self.reset_check,
+            self.swd_clock_combo,
+            self.reset_halt_check,
         ]
         self._rebuild_flm_combo()
         self._refresh_actions()
@@ -271,7 +300,7 @@ class FirmwarePage(ScrollPage):
         path = self.current_flm_path
         if not path:
             self.algo_hint.setText(
-                "内置引擎直接驱动 STM32F1 / GD32F1 Flash 控制器，无需额外算法文件。"
+                "内置引擎为 STM32F1 / GD32F1 免依赖兜底方案；若本机已安装 Keil，客户端会自动匹配官方 .FLM 算法（推荐，如 STM32F10x_128.FLM）。"
             )
         else:
             self.algo_hint.setText(
@@ -283,6 +312,10 @@ class FirmwarePage(ScrollPage):
     def current_flm_path(self) -> str:
         value = self.algo_combo.currentData()
         return str(value) if value else ""
+
+    def current_swd_clock_hz(self) -> int:
+        value = self.swd_clock_combo.currentData()
+        return int(value) if value is not None else 0
 
     def select_flm_by_hint(self, hint: str) -> bool:
         if not hint:
@@ -393,6 +426,8 @@ class FirmwarePage(ScrollPage):
                 "bin_base": base,
                 "verify": self.verify_check.isChecked(),
                 "reset": self.reset_check.isChecked(),
+                "clock_hz": self.current_swd_clock_hz(),
+                "reset_before_flash": self.reset_halt_check.isChecked(),
             }
         )
 

@@ -2,6 +2,7 @@
 #include "config_store.h"
 #include "led_wifi_manager.h"
 #include "swd_dap_engine.h"
+#include "web_portal.h"
 #include "wle_protocol.h"
 
 #include <ESP8266WiFi.h>
@@ -33,6 +34,8 @@ static char       s_ownerHost[32] = {0};
 
 static WiFiClient s_dapClient;
 static bool       s_dapClientActive = false;
+static bool       s_dapClientIsOwner = true;
+static bool       s_dapConnFresh = true;
 static size_t     s_dapRxFill = 0;
 
 // 0 = idle, 1 = waiting for auth frame, 2 = active UART bridge
@@ -85,10 +88,19 @@ uint64_t sessionGetUartTxTotal() {
 static bool sendAll(WiFiClient& c, const void* data, size_t len) {
     const uint8_t* p = (const uint8_t*)data;
     size_t sent = 0;
+    uint32_t lastProgressMs = millis();
     while (sent < len) {
         size_t n = c.write(p + sent, len - sent);
-        if (n == 0) return false;
-        sent += n;
+        if (n > 0) {
+            sent += n;
+            lastProgressMs = millis();
+            continue;
+        }
+        // Retry briefly when lwIP send buffer is transiently full on large DAP read responses.
+        if (!c.connected() || (millis() - lastProgressMs > 500UL)) {
+            return false;
+        }
+        yield();
     }
     return true;
 }
@@ -173,6 +185,8 @@ static void dapCloseClient() {
     // has already reached CLOSE_WAIT is still released properly.
     s_dapClient.stop();
     s_dapClientActive = false;
+    s_dapClientIsOwner = true;
+    s_dapConnFresh = true;
     s_dapRxFill = 0;
 }
 
@@ -243,17 +257,11 @@ static void dapServerPoll() {
         if (!nc) break;
 
         IPAddress rip = nc.remoteIP();
-        // 1-to-1 IP authorization: if locked by a client PC, only that PC's IP
-        // (including Keil UV4.exe on that same PC) is permitted on :3240.
-        bool allowed = !s_sessionBusy || (s_ownerIp == rip);
-        if (!allowed) {
-            nc.stop();
-            continue;
-        }
+        // 1-to-1 IP authorization for DAP: non-owner IPs may only open a short
+        // HTTP admin request (never displace an active DAP/Keil session).
+        bool isOwner = !s_sessionBusy || (s_ownerIp == rip);
         if (s_dapClientActive) {
-            // Same host reconnected (e.g. Keil restarted debug session):
-            // replace the previous stale socket.
-            if (!s_sessionBusy || s_ownerIp == rip) {
+            if (isOwner) {
                 dapCloseClient();
             } else {
                 nc.stop();
@@ -263,6 +271,8 @@ static void dapServerPoll() {
         s_dapClient = nc;
         s_dapClient.setNoDelay(true);
         s_dapClientActive = true;
+        s_dapClientIsOwner = isOwner;
+        s_dapConnFresh = true;
         s_dapRxFill = 0;
     }
 
@@ -288,6 +298,25 @@ static void dapServerPoll() {
     while (s_dapRxFill - offset > 0 && !closeConn) {
         const uint8_t* p = s_dapRxBuf + offset;
         size_t avail = s_dapRxFill - offset;
+
+        // Case 0: Lightweight STA HTTP Admin Portal multiplexed onto :3240
+        if (s_dapConnFresh && offset == 0) {
+            if (avail < 5 && (p[0] == 'G' || p[0] == 'P' || p[0] == 'H')) {
+                break; // wait for HTTP method verb
+            }
+            if ((avail >= 4 && memcmp(p, "GET ", 4) == 0) ||
+                (avail >= 5 && (memcmp(p, "POST ", 5) == 0 || memcmp(p, "HEAD ", 5) == 0))) {
+                webPortalHandleStaHttp(s_dapClient, s_dapRxBuf, s_dapRxFill, sizeof(s_dapRxBuf));
+                dapCloseClient();
+                return;
+            }
+            s_dapConnFresh = false;
+            if (!s_dapClientIsOwner) {
+                // Non-owner attempted DAP traffic: reject immediately
+                dapCloseClient();
+                return;
+            }
+        }
 
         // Case 1: elaphureLink 12-byte Handshake [0x8a, 0x65, 0x6c, 0x70, ...]
         if (avail >= 4 && p[0] == 0x8a && p[1] == 0x65 && p[2] == 0x6c && p[3] == 0x70) {

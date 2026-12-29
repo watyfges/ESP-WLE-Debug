@@ -53,13 +53,13 @@ static uint8_t  s_pinDio  = DEFAULT_PIN_SWDIO;
 static uint8_t  s_pinRst  = DEFAULT_PIN_NRST;
 
 static uint8_t  s_debugPort    = DAP_PORT_DISABLED;
-static uint8_t  s_idleCycles   = 0;
+static uint8_t  s_idleCycles   = 4;
 static uint16_t s_waitRetry    = 100;
 static uint16_t s_matchRetry   = 100;
 static uint8_t  s_turnaround   = 1;
 static uint8_t  s_dataPhase    = 0;
-static uint32_t s_clockHz      = 4000000;
-static uint32_t s_halfCycleTicks = 24; // CPU cycles per half SWCLK at 240MHz
+static uint32_t s_clockHz      = 1000000;
+static uint32_t s_halfCycleTicks = 114; // CPU cycles per half SWCLK at 240MHz
 static volatile bool s_transferAbort = false;
 // CMSIS-DAP keeps the MATCH_MASK across DAP_Transfer packets. Keil writes the
 // mask in one packet (e.g. 0x00010000) and then issues MATCH_VALUE polling
@@ -115,7 +115,7 @@ static void updateClockDelay(uint32_t hz) {
     if (hz > 20000000) hz = 20000000;
     s_clockHz = hz;
     uint32_t halfTicks = (240000000UL / (hz * 2UL));
-    s_halfCycleTicks = (halfTicks > 8) ? (halfTicks - 6) : 2;
+    s_halfCycleTicks = (halfTicks < 2) ? 2 : halfTicks;
 }
 
 void dapReinitPins() {
@@ -124,10 +124,12 @@ void dapReinitPins() {
     s_pinRst = g_config.pin_nrst;
 
     pinMode(s_pinClk, OUTPUT);
+    gpio_set_drive_capability((gpio_num_t)s_pinClk, GPIO_DRIVE_CAP_1);
     fastPinHigh(s_pinClk);
 
     pinMode(s_pinDio, INPUT_PULLUP);
     gpio_set_pull_mode((gpio_num_t)s_pinDio, GPIO_PULLUP_ONLY);
+    gpio_set_drive_capability((gpio_num_t)s_pinDio, GPIO_DRIVE_CAP_1);
     fastPinHigh(s_pinDio);
     fastPinOutMode(s_pinDio);
 
@@ -137,7 +139,7 @@ void dapReinitPins() {
 }
 
 void dapEngineInit() {
-    updateClockDelay(4000000);
+    updateClockDelay(1000000);
     dapReinitPins();
 }
 
@@ -188,6 +190,7 @@ static uint8_t IRAM_ATTR swdTransferOnce(uint8_t req, uint32_t* data) {
     uint32_t bit, val, parity;
 
     // 1. Packet Request (8 bits): Start(1), APnDP, RnW, A2, A3, Parity, Stop(0), Park(1)
+    fastPinOutMode(s_pinClk);
     fastPinOutMode(s_pinDio);
     swdWriteBit(1U);
     bit = (req >> 0) & 1U; swdWriteBit(bit); parity  = bit;
@@ -221,10 +224,12 @@ static uint8_t IRAM_ATTR swdTransferOnce(uint8_t req, uint32_t* data) {
             // Turnaround (Target -> Host)
             swdTurnaroundCycles(s_turnaround);
             fastPinOutMode(s_pinDio);
-            if ((parity ^ bit) & 1U) {
-                ack = DAP_TRANSFER_ERROR;
-            } else if (data) {
-                *data = val;
+            if (data) {
+                if ((parity ^ bit) & 1U) {
+                    ack = DAP_TRANSFER_ERROR;
+                } else {
+                    *data = val;
+                }
             }
         } else {
             // Turnaround (Target -> Host) then Host -> Target Write 32-bit data + parity
@@ -279,12 +284,53 @@ static uint8_t IRAM_ATTR swdTransferOnce(uint8_t req, uint32_t* data) {
     return (uint8_t)ack;
 }
 
+// Inline SWD Line Reset for transparent recovery after noisy protocol glitches
+// (e.g. ACK=0x07/0x00 where the target did not execute or auto-increment TAR).
+static bool swdInlineLineReset() {
+    fastPinOutMode(s_pinClk);
+    fastPinOutMode(s_pinDio);
+    for (uint8_t i = 0; i < 56; ++i) swdWriteBit(1U);
+    for (uint8_t i = 0; i < 4; ++i)  swdWriteBit(0U);
+    uint32_t dpidr = 0;
+    uint8_t ack = swdTransferOnce(0x02, &dpidr); // DP IDCODE read
+    if (ack != DAP_TRANSFER_OK || dpidr == 0 || dpidr == 0xFFFFFFFFUL) {
+        return false;
+    }
+    uint32_t abortVal = 0x1EUL; // Clear all sticky error flags
+    swdTransferOnce(0x00, &abortVal);
+    return true;
+}
+
 static uint8_t swdTransferRetry(uint8_t req, uint32_t* data) {
     uint8_t ack = 0;
+    uint8_t protoRetry = 0;
     uint16_t retry = s_waitRetry;
-    do {
+    while (!s_transferAbort) {
         ack = swdTransferOnce(req, data);
-    } while (ack == DAP_TRANSFER_WAIT && !s_transferAbort && retry--);
+        if (ack == DAP_TRANSFER_OK || ack == DAP_TRANSFER_FAULT) {
+            return ack;
+        }
+        if (ack == DAP_TRANSFER_WAIT) {
+            if (retry == 0) return ack;
+            if ((retry & 0x1F) == 0) yield();
+            retry--;
+            continue;
+        }
+        if (ack == DAP_TRANSFER_ERROR) {
+            // Only retry idempotent DP reads on parity error so AP TAR never drifts.
+            if (!(req & DAP_TRANSFER_APnDP) && (req & DAP_TRANSFER_RnW) && protoRetry < 3) {
+                protoRetry++;
+                yield();
+                continue;
+            }
+            return ack;
+        }
+        // Protocol error (e.g. 0x07/0x00): line-reset and retry safely
+        if (protoRetry >= 3) return ack;
+        protoRetry++;
+        yield();
+        if (!swdInlineLineReset()) return ack;
+    }
     return ack;
 }
 
@@ -372,6 +418,7 @@ static size_t executeOneCommand(const uint8_t* req, size_t req_avail,
             *consumed = 1;
             s_debugPort = DAP_PORT_DISABLED;
             fastPinInMode(s_pinDio);
+            fastPinInMode(s_pinClk);
             resp[1] = DAP_OK;
             return 2;
         }
@@ -379,8 +426,9 @@ static size_t executeOneCommand(const uint8_t* req, size_t req_avail,
         case ID_DAP_TransferConfigure: {
             if (req_avail < 6) { *consumed = 0; return 0; }
             *consumed = 6;
-            s_idleCycles = req[1];
+            s_idleCycles = (req[1] < 4) ? 4 : req[1];
             s_waitRetry  = (uint16_t)req[2] | ((uint16_t)req[3] << 8);
+            if (s_waitRetry < 200) s_waitRetry = 200;
             s_matchRetry = (uint16_t)req[4] | ((uint16_t)req[5] << 8);
             resp[1] = DAP_OK;
             return 2;
@@ -435,11 +483,20 @@ static size_t executeOneCommand(const uint8_t* req, size_t req_avail,
                                             ((uint32_t)req[rPos+2] << 16) | ((uint32_t)req[rPos+3] << 24);
                         rPos += 4;
                         uint16_t mRetry = s_matchRetry;
+                        uint8_t  errRetry = 3;
                         do {
-                            respVal = swdTransferRetry(reqByte, &data);
+                            respVal = swdTransferRetry(reqByte, (reqByte & DAP_TRANSFER_APnDP) ? nullptr : &data);
+                            if (respVal == DAP_TRANSFER_ERROR && errRetry > 0) {
+                                errRetry--;
+                                continue;
+                            }
                             if (respVal != DAP_TRANSFER_OK) break;
                             if (reqByte & DAP_TRANSFER_APnDP) {
                                 respVal = swdTransferRetry(DP_RDBUFF_REQ | DAP_TRANSFER_RnW, &data);
+                                if (respVal == DAP_TRANSFER_ERROR && errRetry > 0) {
+                                    errRetry--;
+                                    continue;
+                                }
                                 if (respVal != DAP_TRANSFER_OK) break;
                             }
                             if ((data & s_transferMatchMask) == (matchVal & s_transferMatchMask)) break;
@@ -631,6 +688,7 @@ static size_t executeOneCommand(const uint8_t* req, size_t req_avail,
             uint8_t  pinSelect = req[2];
             uint32_t pinWaitUs = (uint32_t)req[3] | ((uint32_t)req[4] << 8) |
                                  ((uint32_t)req[5] << 16) | ((uint32_t)req[6] << 24);
+            if (pinWaitUs > 2000000UL) pinWaitUs = 2000000UL;
             // Bit0: SWCLK/TCK, Bit1: SWDIO/TMS, Bit7: nRESET
             if (pinSelect & (1U << 0)) {
                 fastPinOutMode(s_pinClk);
@@ -649,14 +707,23 @@ static size_t executeOneCommand(const uint8_t* req, size_t req_avail,
                 }
             }
 
+            uint8_t waitMask = pinSelect;
+            if (s_pinRst >= 48) waitMask &= ~(1U << 7);
+
             uint32_t startUs = micros();
             uint8_t  pinIn = 0;
             do {
                 pinIn = 0;
                 if (fastPinRead(s_pinClk)) pinIn |= (1U << 0);
                 if (fastPinRead(s_pinDio)) pinIn |= (1U << 1);
-                if (s_pinRst >= 48 || digitalRead(s_pinRst)) pinIn |= (1U << 7);
-                if ((pinIn & pinSelect) == (pinOut & pinSelect)) break;
+                if (s_pinRst >= 48) {
+                    if (pinSelect & (1U << 7)) pinIn |= (pinOut & (1U << 7));
+                    else                       pinIn |= (1U << 7);
+                } else if (digitalRead(s_pinRst)) {
+                    pinIn |= (1U << 7);
+                }
+                if ((pinIn & waitMask) == (pinOut & waitMask)) break;
+                if ((uint32_t)(micros() - startUs) >= 1000UL) yield();
             } while ((uint32_t)(micros() - startUs) < pinWaitUs);
 
             resp[1] = pinIn;
@@ -681,6 +748,7 @@ static size_t executeOneCommand(const uint8_t* req, size_t req_avail,
             if (req_avail < 2 + byteCount) { *consumed = 0; return 0; }
             *consumed = 2 + byteCount;
 
+            fastPinOutMode(s_pinClk);
             fastPinOutMode(s_pinDio);
             const uint8_t* seqData = &req[2];
             for (uint32_t i = 0; i < bitCount; ++i) {
@@ -718,6 +786,7 @@ static size_t executeOneCommand(const uint8_t* req, size_t req_avail,
             if (pos > req_avail) { *consumed = 0; return 0; }
             *consumed = pos;
 
+            fastPinOutMode(s_pinClk);
             resp[1] = DAP_OK;
             size_t rPos = 2;
             size_t wPos = 2;
