@@ -6,7 +6,7 @@
 // All external debug & UART signals are grouped on the LEFT J1 Header!
 // ============================================================================
 
-#define WLE_FW_VERSION              "1.0.0-S3"
+#define WLE_FW_VERSION              "2.1.0-S3"
 
 // Left Header (J1) Default Signals
 #define DEFAULT_PIN_SWCLK           4   // J1 Pin 4

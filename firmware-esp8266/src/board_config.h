@@ -25,7 +25,7 @@
 //   - UART is fixed to UART0: (TX=1, RX=3) or swapped (TX=15, RX=13).
 // ============================================================================
 
-#define WLE_FW_VERSION              "1.0.0-8266"
+#define WLE_FW_VERSION              "2.1.0-8266"
 
 #define WLE_PIN_NONE                0xFF
 
